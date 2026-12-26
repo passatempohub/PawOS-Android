@@ -1,0 +1,32 @@
+
+name: Paw OS - Teste do ambiente
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Identificar sistema
+        run: |
+          echo "=== SISTEMA ==="
+          uname -a
+          lsb_release -a
+
+      - name: Verificar armazenamento
+        run: |
+          echo "=== ARMAZENAMENTO ==="
+          df -h /
+
+      - name: Verificar memória
+        run: |
+          echo "=== MEMORIA ==="
+          free -h
+
+      - name: Verificar processador
+        run: |
+          echo "=== PROCESSADOR ==="
+          nproc
+          lscpu
