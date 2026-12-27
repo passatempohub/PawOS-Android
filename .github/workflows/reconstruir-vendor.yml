@@ -1,0 +1,56 @@
+
+name: Paw OS - Reconstruir Vendor
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reconstruir:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Preparar ambiente
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y brotli git python3
+
+      - name: Baixar arquivos do firmware V22
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p input output
+
+          gh release download firmware-v22 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "vendor.new.dat.br" \
+            --pattern "vendor.transfer.list" \
+            --dir input
+
+      - name: Descompactar Vendor
+        run: |
+          brotli --decompress \
+            --output=input/vendor.new.dat \
+            input/vendor.new.dat.br
+
+      - name: Obter ferramenta de reconstrução
+        run: |
+          git clone https://github.com/xpirt/sdat2img.git tools/sdat2img
+
+      - name: Reconstruir vendor.img
+        run: |
+          python3 tools/sdat2img/sdat2img.py \
+            input/vendor.transfer.list \
+            input/vendor.new.dat \
+            output/vendor.img
+
+          ls -lh output/vendor.img
+
+      - name: Disponibilizar imagem reconstruída
+        uses: actions/upload-artifact@v4
+        with:
+          name: PawOS-Vendor-V22
+          path: output/vendor.img
+          retention-days: 7
