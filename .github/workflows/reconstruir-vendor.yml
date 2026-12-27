@@ -1,5 +1,5 @@
 
-name: Paw OS - Reconstruir Vendor
+name: Paw OS - Analisar Vendor
 
 on:
   workflow_dispatch:
@@ -8,16 +8,16 @@ permissions:
   contents: read
 
 jobs:
-  reconstruir:
+  analisar:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Preparar ambiente
+      - name: Preparar ferramentas
         run: |
           sudo apt-get update
-          sudo apt-get install -y brotli git python3
+          sudo apt-get install -y brotli e2fsprogs file python3 git
 
-      - name: Baixar arquivos do firmware V22
+      - name: Baixar firmware V22
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -29,28 +29,66 @@ jobs:
             --pattern "vendor.transfer.list" \
             --dir input
 
-      - name: Descompactar Vendor
+      - name: Reconstruir Vendor
         run: |
-          brotli --decompress \
+          brotli -d \
             --output=input/vendor.new.dat \
             input/vendor.new.dat.br
 
-      - name: Obter ferramenta de reconstrução
-        run: |
-          git clone https://github.com/xpirt/sdat2img.git tools/sdat2img
+          git clone https://github.com/xpirt/sdat2img.git tools
 
-      - name: Reconstruir vendor.img
-        run: |
-          python3 tools/sdat2img/sdat2img.py \
+          python3 tools/sdat2img.py \
             input/vendor.transfer.list \
             input/vendor.new.dat \
             output/vendor.img
 
-          ls -lh output/vendor.img
+      - name: Identificar formato da imagem
+        run: |
+          file output/vendor.img | tee output/formato.txt
+          blkid output/vendor.img | tee output/particao.txt || true
+          dumpe2fs -h output/vendor.img \
+            > output/cabecalho-ext4.txt 2>&1 || true
 
-      - name: Disponibilizar imagem reconstruída
+      - name: Analisar conteúdo do Vendor
+        run: |
+          IMG="$PWD/output/vendor.img"
+          REPORT="output/relatorio-vendor.txt"
+
+          echo "=== PAW OS - ANALISE DO VENDOR ===" > "$REPORT"
+
+          echo "=== RAIZ DO VENDOR ===" >> "$REPORT"
+          debugfs -R "ls -p /" "$IMG" >> "$REPORT" 2>&1
+
+          for path in \
+            /build.prop \
+            /etc/build.prop \
+            /etc/vintf/manifest.xml \
+            /etc/vintf/compatibility_matrix.xml
+          do
+            echo "" >> "$REPORT"
+            echo "=== $path ===" >> "$REPORT"
+            debugfs -R "cat $path" "$IMG" >> "$REPORT" 2>&1
+          done
+
+          for path in \
+            /lib/hw \
+            /lib \
+            /lib/modules \
+            /firmware \
+            /etc
+          do
+            echo "" >> "$REPORT"
+            echo "=== LISTAGEM: $path ===" >> "$REPORT"
+            debugfs -R "ls -p $path" "$IMG" >> "$REPORT" 2>&1
+          done
+
+      - name: Salvar relatório
         uses: actions/upload-artifact@v4
         with:
-          name: PawOS-Vendor-V22
-          path: output/vendor.img
+          name: PawOS-Analise-Vendor-V22
+          path: |
+            output/relatorio-vendor.txt
+            output/formato.txt
+            output/particao.txt
+            output/cabecalho-ext4.txt
           retention-days: 7
