@@ -1,0 +1,205 @@
+
+name: Analisar Boot Kernel
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '**/boot.img'
+      - '.github/workflows/analisar-boot-kernel.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  analisar:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar arquivos do repositorio
+        uses: actions/checkout@v4
+
+      - name: Localizar boot.img
+        id: localizar
+        shell: bash
+        run: |
+          BOOT=$(find . -type f -name "boot.img" \
+            -not -path "./.git/*" | head -n 1)
+
+          if [ -z "$BOOT" ]; then
+            echo "ERRO: boot.img nao encontrado."
+            exit 1
+          fi
+
+          echo "Arquivo encontrado: $BOOT"
+          echo "boot=$BOOT" >> "$GITHUB_OUTPUT"
+
+      - name: Analisar imagem e extrair informacoes
+        env:
+          BOOT: ${{ steps.localizar.outputs.boot }}
+        run: |
+          mkdir -p resultado
+
+          python3 - <<'PY'
+          import os
+          import struct
+          import hashlib
+          import gzip
+          import zlib
+          from pathlib import Path
+
+          boot = Path(os.environ["BOOT"])
+          data = boot.read_bytes()
+          out = Path("resultado")
+          report = []
+
+          def add(text=""):
+              report.append(str(text))
+
+          add("=== PAW OS - ANALISE DO BOOT ===")
+          add(f"Arquivo: {boot}")
+          add(f"Tamanho: {len(data)} bytes")
+          add(f"SHA256: {hashlib.sha256(data).hexdigest()}")
+          add()
+
+          add("=== CABECALHO ANDROID ===")
+
+          if data[:8] == b"ANDROID!":
+              add("Magic: ANDROID! (confirmado)")
+
+              if len(data) >= 44:
+                  kernel_size = struct.unpack_from("<I", data, 8)[0]
+                  ramdisk_size = struct.unpack_from("<I", data, 16)[0]
+                  second_size = struct.unpack_from("<I", data, 24)[0]
+                  page_size = struct.unpack_from("<I", data, 36)[0]
+
+                  add(f"Kernel size: {kernel_size}")
+                  add(f"Ramdisk size: {ramdisk_size}")
+                  add(f"Second size: {second_size}")
+                  add(f"Page size: {page_size}")
+
+                  if page_size and page_size <= 65536:
+                      kernel_start = page_size
+                      kernel_end = kernel_start + kernel_size
+
+                      if kernel_end <= len(data):
+                          kernel = data[kernel_start:kernel_end]
+                          (out / "kernel.bin").write_bytes(kernel)
+                          add("Kernel extraido: kernel.bin")
+
+                          ramdisk_start = (
+                              kernel_start +
+                              ((kernel_size + page_size - 1) // page_size)
+                              * page_size
+                          )
+                          ramdisk_end = ramdisk_start + ramdisk_size
+
+                          if ramdisk_end <= len(data) and ramdisk_size:
+                              ramdisk = data[ramdisk_start:ramdisk_end]
+                              (out / "ramdisk.img").write_bytes(ramdisk)
+                              add("Ramdisk extraido: ramdisk.img")
+                          else:
+                              add("Ramdisk: nao foi possivel extrair.")
+
+                          # Procura assinatura de Device Tree
+                          magic = b"\xd0\x0d\xfe\xed"
+                          offsets = []
+                          pos = 0
+
+                          while True:
+                              pos = kernel.find(magic, pos)
+                              if pos < 0:
+                                  break
+                              offsets.append(pos)
+                              pos += 4
+
+                          add(f"Assinaturas FDT no kernel: {len(offsets)}")
+                          if offsets:
+                              add("Offsets FDT: " +
+                                  ", ".join(map(str, offsets[:20])))
+                      else:
+                          add("ERRO: tamanho do kernel ultrapassa o boot.img.")
+                  else:
+                      add("Tamanho de pagina inesperado.")
+          else:
+              add("Magic ANDROID! nao encontrado.")
+              add("A imagem pode usar outro formato de boot.")
+
+          add()
+          add("=== CONFIGURACAO ORIGINAL DO KERNEL ===")
+
+          start = data.find(b"IKCFG_ST")
+          end = data.find(b"IKCFG_ED", start + 8) if start >= 0 else -1
+
+          if start >= 0 and end > start:
+              blob = data[start + 8:end]
+              decoded = None
+
+              for wbits in (31, 15, -15):
+                  try:
+                      decoded = zlib.decompress(blob, wbits)
+                      break
+                  except Exception:
+                      pass
+
+              if decoded:
+                  (out / "kernel.config").write_bytes(decoded)
+                  add("Configuracao extraida: kernel.config")
+                  add(f"Tamanho da configuracao: {len(decoded)} bytes")
+              else:
+                  add("Marcadores encontrados, mas descompressao falhou.")
+                  (out / "config_comprimida.bin").write_bytes(blob)
+          else:
+              add("Marcadores IKCFG_ST / IKCFG_ED nao encontrados.")
+
+          add()
+          add("=== IDENTIFICACAO POR STRINGS ===")
+
+          import re
+          strings = re.findall(rb"[\x20-\x7e]{6,}", data)
+          keywords = [
+              b"Linux version",
+              b"4.9.56",
+              b"sun8iw15",
+              b"sunxi",
+              b"Allwinner",
+              b"ARMv7",
+              b"Android",
+              b"gcc version",
+              b"CONFIG_ARCH_SUNXI"
+          ]
+
+          found = set()
+
+          for item in strings:
+              for key in keywords:
+                  if key.lower() in item.lower():
+                      found.add(item.decode("ascii", "replace"))
+
+          for item in sorted(found):
+              add(item)
+
+          if not found:
+              add("Nenhuma string conhecida encontrada.")
+
+          add()
+          add("=== OBSERVACAO ===")
+          add("Este relatorio analisa a imagem compilada.")
+          add("Ele nao recupera o codigo-fonte completo do kernel.")
+          add("A configuracao extraida, se presente, ajuda a")
+          add("procurar a arvore de codigo-fonte correspondente.")
+
+          (out / "relatorio.txt").write_text(
+              "\n".join(report), encoding="utf-8"
+          )
+
+          print("\n".join(report))
+          PY
+
+      - name: Publicar resultados
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PawOS-Analise-Boot-Kernel
+          path: resultado/
+          if-no-files-found: warn
