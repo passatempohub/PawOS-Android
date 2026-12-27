@@ -1,5 +1,5 @@
 
-name: Paw OS - Analisar Vendor
+name: Paw OS - Analisar Vendor V22
 
 on:
   workflow_dispatch:
@@ -15,80 +15,82 @@ jobs:
       - name: Preparar ferramentas
         run: |
           sudo apt-get update
-          sudo apt-get install -y brotli e2fsprogs file python3 git
+          sudo apt-get install -y brotli e2fsprogs curl python3
 
-      - name: Baixar firmware V22
+      - name: Baixar arquivos do firmware
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p input output
-
           gh release download firmware-v22 \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "vendor.new.dat.br" \
-            --pattern "vendor.transfer.list" \
-            --dir input
+            --pattern "vendor.transfer.list"
 
-      - name: Reconstruir Vendor
+      - name: Reconstruir imagem Vendor
         run: |
-          brotli -d \
-            --output=input/vendor.new.dat \
-            input/vendor.new.dat.br
+          brotli -d vendor.new.dat.br -o vendor.new.dat
 
-          git clone https://github.com/xpirt/sdat2img.git tools
+          curl -L \
+            https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py \
+            -o sdat2img.py
 
-          python3 tools/sdat2img.py \
-            input/vendor.transfer.list \
-            input/vendor.new.dat \
-            output/vendor.img
+          python3 sdat2img.py \
+            vendor.transfer.list \
+            vendor.new.dat \
+            vendor.img
 
-      - name: Identificar formato da imagem
+          file vendor.img
+
+      - name: Analisar os cinco caminhos
         run: |
-          file output/vendor.img | tee output/formato.txt
-          blkid output/vendor.img | tee output/particao.txt || true
-          dumpe2fs -h output/vendor.img \
-            > output/cabecalho-ext4.txt 2>&1 || true
+          mkdir -p relatorio
 
-      - name: Analisar conteúdo do Vendor
-        run: |
-          IMG="$PWD/output/vendor.img"
-          REPORT="output/relatorio-vendor.txt"
+          REPORT="relatorio/relatorio-vendor.txt"
 
-          echo "=== PAW OS - ANALISE DO VENDOR ===" > "$REPORT"
+          echo "=== PAW OS - ANALISE COMPLETA DO VENDOR ===" > "$REPORT"
+          echo "Modelo: Multilaser M7S Plus ML-JI08" >> "$REPORT"
+          echo "Firmware: V22_20220108" >> "$REPORT"
+          echo >> "$REPORT"
 
-          echo "=== RAIZ DO VENDOR ===" >> "$REPORT"
-          debugfs -R "ls -p /" "$IMG" >> "$REPORT" 2>&1
+          analisar_arquivo() {
+            CAMINHO="$1"
+            echo >> "$REPORT"
+            echo "========================================" >> "$REPORT"
+            echo "CAMINHO: $CAMINHO" >> "$REPORT"
+            echo "========================================" >> "$REPORT"
+            debugfs -R "cat $CAMINHO" vendor.img >> "$REPORT" 2>&1 || true
+          }
 
-          for path in \
-            /build.prop \
-            /etc/build.prop \
-            /etc/vintf/manifest.xml \
-            /etc/vintf/compatibility_matrix.xml
-          do
-            echo "" >> "$REPORT"
-            echo "=== $path ===" >> "$REPORT"
-            debugfs -R "cat $path" "$IMG" >> "$REPORT" 2>&1
-          done
+          listar_diretorio() {
+            CAMINHO="$1"
+            echo >> "$REPORT"
+            echo "========================================" >> "$REPORT"
+            echo "DIRETORIO: $CAMINHO" >> "$REPORT"
+            echo "========================================" >> "$REPORT"
+            debugfs -R "ls -l $CAMINHO" vendor.img >> "$REPORT" 2>&1 || true
+          }
 
-          for path in \
-            /lib/hw \
-            /lib \
-            /lib/modules \
-            /firmware \
-            /etc
-          do
-            echo "" >> "$REPORT"
-            echo "=== LISTAGEM: $path ===" >> "$REPORT"
-            debugfs -R "ls -p $path" "$IMG" >> "$REPORT" 2>&1
-          done
+          analisar_arquivo "/manifest.xml"
+          analisar_arquivo "/compatibility_matrix.xml"
+          analisar_arquivo "/etc/fstab.sun8iw15p1"
+
+          listar_diretorio "/etc/firmware"
+          listar_diretorio "/modules"
+
+          echo >> "$REPORT"
+          echo "=== OUTROS DIRETORIOS IMPORTANTES ===" >> "$REPORT"
+
+          listar_diretorio "/lib/modules"
+          listar_diretorio "/etc/init"
+
+          echo >> "$REPORT"
+          echo "=== FIM DA ANALISE ===" >> "$REPORT"
+
+          cat "$REPORT"
 
       - name: Salvar relatório
         uses: actions/upload-artifact@v4
         with:
-          name: PawOS-Analise-Vendor-V22
-          path: |
-            output/relatorio-vendor.txt
-            output/formato.txt
-            output/particao.txt
-            output/cabecalho-ext4.txt
+          name: PawOS-Analise-Completa-Vendor-V22
+          path: relatorio/relatorio-vendor.txt
           retention-days: 7
