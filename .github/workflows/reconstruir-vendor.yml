@@ -1,5 +1,5 @@
 
-name: Paw OS - Analisar Vendor V22
+name: Paw OS - Analise dos Modulos do Vendor
 
 on:
   workflow_dispatch:
@@ -15,82 +15,147 @@ jobs:
       - name: Preparar ferramentas
         run: |
           sudo apt-get update
-          sudo apt-get install -y brotli e2fsprogs curl python3
+          sudo apt-get install -y brotli e2fsprogs file kmod curl python3
 
-      - name: Baixar arquivos do firmware
+      - name: Baixar firmware V22
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          mkdir -p input output
+
           gh release download firmware-v22 \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "vendor.new.dat.br" \
-            --pattern "vendor.transfer.list"
+            --pattern "vendor.transfer.list" \
+            --dir input
 
       - name: Reconstruir imagem Vendor
         run: |
-          brotli -d vendor.new.dat.br -o vendor.new.dat
+          brotli -d \
+            input/vendor.new.dat.br \
+            -o input/vendor.new.dat
 
-          curl -L \
+          curl -fL \
             https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py \
-            -o sdat2img.py
+            -o input/sdat2img.py
 
-          python3 sdat2img.py \
-            vendor.transfer.list \
-            vendor.new.dat \
-            vendor.img
+          python3 input/sdat2img.py \
+            input/vendor.transfer.list \
+            input/vendor.new.dat \
+            output/vendor.img
 
-          file vendor.img
+          file output/vendor.img
 
-      - name: Analisar os cinco caminhos
+      - name: Extrair modulos e configuracoes
         run: |
-          mkdir -p relatorio
+          mkdir -p output/modules output/init
 
-          REPORT="relatorio/relatorio-vendor.txt"
+          debugfs -R "rdump /modules output/modules" \
+            output/vendor.img
 
-          echo "=== PAW OS - ANALISE COMPLETA DO VENDOR ===" > "$REPORT"
-          echo "Modelo: Multilaser M7S Plus ML-JI08" >> "$REPORT"
-          echo "Firmware: V22_20220108" >> "$REPORT"
-          echo >> "$REPORT"
+          debugfs -R "rdump /etc/init output/init" \
+            output/vendor.img
 
-          analisar_arquivo() {
-            CAMINHO="$1"
-            echo >> "$REPORT"
-            echo "========================================" >> "$REPORT"
-            echo "CAMINHO: $CAMINHO" >> "$REPORT"
-            echo "========================================" >> "$REPORT"
-            debugfs -R "cat $CAMINHO" vendor.img >> "$REPORT" 2>&1 || true
-          }
+      - name: Analisar modulos do kernel
+        shell: bash
+        run: |
+          REPORT="output/relatorio-modulos.txt"
 
-          listar_diretorio() {
-            CAMINHO="$1"
-            echo >> "$REPORT"
-            echo "========================================" >> "$REPORT"
-            echo "DIRETORIO: $CAMINHO" >> "$REPORT"
-            echo "========================================" >> "$REPORT"
-            debugfs -R "ls -l $CAMINHO" vendor.img >> "$REPORT" 2>&1 || true
-          }
+          cat > "$REPORT" <<'EOF'
+          ========================================
+          PAW OS - ANALISE DOS MODULOS
+          ========================================
+          Dispositivo: Multilaser M7S Plus ML-JI08
+          Firmware: V22_20220108
+          Kernel de referencia: Linux 4.9.56
+          ========================================
 
-          analisar_arquivo "/manifest.xml"
-          analisar_arquivo "/compatibility_matrix.xml"
-          analisar_arquivo "/etc/fstab.sun8iw15p1"
+          EOF
 
-          listar_diretorio "/etc/firmware"
-          listar_diretorio "/modules"
+          echo "=== IDENTIFICACAO DOS MODULOS ===" >> "$REPORT"
 
-          echo >> "$REPORT"
-          echo "=== OUTROS DIRETORIOS IMPORTANTES ===" >> "$REPORT"
+          find output/modules -type f -name "*.ko" -print0 |
+          while IFS= read -r -d '' MODULE; do
 
-          listar_diretorio "/lib/modules"
-          listar_diretorio "/etc/init"
+            echo "" >> "$REPORT"
+            echo "----------------------------------------" >> "$REPORT"
+            echo "MODULO: $MODULE" >> "$REPORT"
+            echo "----------------------------------------" >> "$REPORT"
 
-          echo >> "$REPORT"
-          echo "=== FIM DA ANALISE ===" >> "$REPORT"
+            echo "[ARQUITETURA E FORMATO]" >> "$REPORT"
+            file "$MODULE" >> "$REPORT" 2>&1 || true
 
-          cat "$REPORT"
+            echo "" >> "$REPORT"
+            echo "[VERMAGIC]" >> "$REPORT"
+            modinfo -F vermagic "$MODULE" >> "$REPORT" 2>&1 || true
 
-      - name: Salvar relatório
+            echo "" >> "$REPORT"
+            echo "[DEPENDENCIAS]" >> "$REPORT"
+            modinfo -F depends "$MODULE" >> "$REPORT" 2>&1 || true
+
+            echo "" >> "$REPORT"
+            echo "[NOME]" >> "$REPORT"
+            modinfo -F name "$MODULE" >> "$REPORT" 2>&1 || true
+
+            echo "" >> "$REPORT"
+            echo "[ALIAS]" >> "$REPORT"
+            modinfo -F alias "$MODULE" >> "$REPORT" 2>&1 || true
+
+            echo "" >> "$REPORT"
+            echo "[DESCRICAO]" >> "$REPORT"
+            modinfo -F description "$MODULE" >> "$REPORT" 2>&1 || true
+
+            echo "" >> "$REPORT"
+            echo "[INFORMACOES COMPLETAS]" >> "$REPORT"
+            modinfo "$MODULE" >> "$REPORT" 2>&1 || true
+
+          done
+
+          echo "" >> "$REPORT"
+          echo "=== RESUMO DOS MODULOS ===" >> "$REPORT"
+
+          find output/modules -type f -name "*.ko" |
+            wc -l >> "$REPORT"
+
+          echo "" >> "$REPORT"
+          echo "=== VERSOES VERMAGIC ENCONTRADAS ===" >> "$REPORT"
+
+          find output/modules -type f -name "*.ko" -print0 |
+          while IFS= read -r -d '' MODULE; do
+            modinfo -F vermagic "$MODULE" 2>/dev/null || true
+          done | sort -u >> "$REPORT"
+
+      - name: Analisar carregamento dos modulos
+        run: |
+          REPORT="output/relatorio-carregamento.txt"
+
+          echo "=== PAW OS - CARREGAMENTO DOS MODULOS ===" > "$REPORT"
+
+          echo "" >> "$REPORT"
+          echo "=== COMANDOS INSmod E MODPROBE ===" >> "$REPORT"
+
+          grep -RniE \
+            'insmod|modprobe|modules' \
+            output/init \
+            >> "$REPORT" 2>&1 || true
+
+          echo "" >> "$REPORT"
+          echo "=== ARQUIVOS INIT DISPONIVEIS ===" >> "$REPORT"
+
+          find output/init -type f -print >> "$REPORT"
+
+      - name: Gerar inventario dos modulos
+        run: |
+          find output/modules -type f -name "*.ko" \
+            -printf "%f %s bytes\n" \
+            | sort > output/inventario-modulos.txt
+
+      - name: Disponibilizar relatorios
         uses: actions/upload-artifact@v4
         with:
-          name: PawOS-Analise-Completa-Vendor-V22
-          path: relatorio/relatorio-vendor.txt
+          name: PawOS-Analise-Modulos-V22
+          path: |
+            output/relatorio-modulos.txt
+            output/relatorio-carregamento.txt
+            output/inventario-modulos.txt
           retention-days: 7
