@@ -1,11 +1,10 @@
-
 name: Paw OS - Auditoria Geral Completa
 
 on:
   workflow_dispatch:
     inputs:
       caos_url:
-        description: "URL direta da imagem GSI CAOS (opcional)"
+        description: "URL direta da imagem CAOS (opcional)"
         required: false
         type: string
 
@@ -14,849 +13,701 @@ permissions:
 
 jobs:
   auditoria:
-    name: Auditoria do Multilaser M7S Plus
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 45
+
+    env:
+      REPO: passatempohub/PawOS-Android
+      RELEASE_TAG: firmware-v22
+      SYSTEM_DRIVE_ID: 1gdl72VvRJikwKyzJLN-w-c-LSJFEQHfh
 
     steps:
-      - name: Baixar repositório
+      - name: Baixar arquivos do repositório
         uses: actions/checkout@v4
 
-      - name: Preparar ambiente
+      - name: Preparar ferramentas
+        shell: bash
         run: |
+          set -e
           sudo apt-get update
           sudo apt-get install -y \
-            brotli e2fsprogs kmod file git curl wget \
-            unzip xz-utils device-tree-compiler \
-            python3 python3-pip binutils
+            brotli e2fsprogs kmod file git curl wget unzip \
+            xz-utils gzip bzip2 device-tree-compiler \
+            python3 python3-pip python3-venv \
+            libxml2-utils binutils
 
           python3 -m pip install --user --upgrade gdown
-
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-          mkdir -p firmware work output
+          mkdir -p work/release work/system work/vendor
+          mkdir -p work/boot work/output
 
-      - name: Baixar firmware e SYSTEM original
+      - name: Baixar arquivos da release V22
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set +e
+          gh release download "$RELEASE_TAG" \
+            --repo "$REPO" \
+            --dir work/release \
+            > work/output/download_release.log 2>&1
+          RESULT=$?
+          set -e
 
-          echo "Baixando arquivos da release firmware-v22..."
-
-          gh release download firmware-v22 \
-            --repo passatempohub/PawOS-Android \
-            --dir firmware \
-            > output/download_release.log 2>&1
-
-          echo "Baixando SYSTEM do Google Drive..."
-
-          gdown --fuzzy \
-            "https://drive.google.com/file/d/1gdl72VvRJikwKyzJLN-w-c-LSJFEQHfh/view?usp=drivesdk" \
-            -O firmware/system.new.dat.br \
-            > output/download_system.log 2>&1
-
-          if [ -s firmware/system.new.dat.br ]; then
-            echo "SYSTEM baixado corretamente."
-            ls -lh firmware/system.new.dat.br
-          else
-            echo "ERRO: SYSTEM não foi baixado."
+          if [ "$RESULT" -ne 0 ]; then
+            echo "AVISO: não foi possível baixar todos os arquivos da release."
+            cat work/output/download_release.log
           fi
 
           echo "Arquivos disponíveis:"
-          ls -lh firmware || true
+          find work/release -maxdepth 2 -type f -printf '%f\n' || true
+
+      - name: Baixar SYSTEM do Google Drive
+        shell: bash
+        run: |
+          set -e
+
+          URL="https://drive.google.com/uc?id=${SYSTEM_DRIVE_ID}"
+
+          # Não usar --fuzzy: essa opção não existe em algumas
+          # versões do gdown e causou o erro da auditoria anterior.
+          gdown "$URL" \
+            -O work/release/system.new.dat.br \
+            --retries 3 \
+            2>&1 | tee work/output/download_system.log
+
+          test -s work/release/system.new.dat.br
+
+          if ! brotli -t work/release/system.new.dat.br; then
+            echo "ERRO: o arquivo baixado não é um Brotli válido."
+            exit 1
+          fi
+
+          echo "SYSTEM baixado e validado."
 
       - name: Reconstruir imagens SYSTEM e VENDOR
+        shell: bash
         run: |
-          set +e
+          set -e
+
+          find_asset() {
+            local name="$1"
+            find work/release -type f -iname "$name" -print -quit
+          }
+
+          SYSTEM_BR="work/release/system.new.dat.br"
+          SYSTEM_TRANSFER="$(find_asset system.transfer.list)"
+          VENDOR_BR="$(find_asset vendor.new.dat.br)"
+          VENDOR_TRANSFER="$(find_asset vendor.transfer.list)"
+
+          if [ -z "$SYSTEM_TRANSFER" ]; then
+            echo "ERRO: system.transfer.list não foi encontrado."
+            exit 1
+          fi
+
+          if [ -z "$VENDOR_BR" ] || [ -z "$VENDOR_TRANSFER" ]; then
+            echo "ERRO: arquivos necessários do VENDOR não encontrados."
+            exit 1
+          fi
+
+          brotli -d -f "$SYSTEM_BR" \
+            -o work/release/system.new.dat
+
+          brotli -d -f "$VENDOR_BR" \
+            -o work/release/vendor.new.dat
 
           git clone --depth 1 \
             https://github.com/xpirt/sdat2img.git \
-            work/sdat2img \
-            > output/sdat2img_download.log 2>&1
+            work/sdat2img
 
-          if [ ! -f work/sdat2img/sdat2img.py ]; then
-            echo "ERRO: sdat2img.py não encontrado." \
-              > output/reconstrucao.log
-            exit 0
-          fi
+          python3 work/sdat2img/sdat2img.py \
+            "$SYSTEM_TRANSFER" \
+            work/release/system.new.dat \
+            work/system.img \
+            2>&1 | tee work/output/system_reconstrucao.log
 
-          if [ -s firmware/system.new.dat.br ] && \
-             [ -s firmware/system.transfer.list ]; then
+          python3 work/sdat2img/sdat2img.py \
+            "$VENDOR_TRANSFER" \
+            work/release/vendor.new.dat \
+            work/vendor.img \
+            2>&1 | tee work/output/vendor_reconstrucao.log
 
-            brotli -d -f firmware/system.new.dat.br \
-              -o firmware/system.new.dat \
-              >> output/reconstrucao.log 2>&1
+          test -s work/system.img
+          test -s work/vendor.img
 
-            python3 work/sdat2img/sdat2img.py \
-              firmware/system.transfer.list \
-              firmware/system.new.dat \
-              work/system.img \
-              >> output/reconstrucao.log 2>&1
-
-          else
-            echo "SYSTEM ou transfer.list ausente." \
-              >> output/reconstrucao.log
-          fi
-
-          if [ -s firmware/vendor.new.dat.br ] && \
-             [ -s firmware/vendor.transfer.list ]; then
-
-            brotli -d -f firmware/vendor.new.dat.br \
-              -o firmware/vendor.new.dat \
-              >> output/reconstrucao.log 2>&1
-
-            python3 work/sdat2img/sdat2img.py \
-              firmware/vendor.transfer.list \
-              firmware/vendor.new.dat \
-              work/vendor.img \
-              >> output/reconstrucao.log 2>&1
-
-          else
-            echo "VENDOR ou transfer.list ausente." \
-              >> output/reconstrucao.log
-          fi
-
-          echo "Imagens reconstruídas:"
-          ls -lh work/*.img 2>/dev/null || true
-
-      - name: Extrair SYSTEM e VENDOR com correção de permissões
+      - name: Verificar e extrair SYSTEM e VENDOR
+        shell: bash
         run: |
           set +e
 
-          mkdir -p work/system work/vendor
+          for PART in system vendor; do
+            IMG="work/${PART}.img"
+            DEST="work/${PART}"
 
-          if [ -s work/system.img ]; then
-            sudo debugfs -R \
-              "rdump / $GITHUB_WORKSPACE/work/system" \
-              work/system.img \
-              > output/system_extracao.log 2>&1
-          else
-            echo "system.img ausente." \
-              > output/system_extracao.log
-          fi
+            mkdir -p "$DEST"
 
-          if [ -s work/vendor.img ]; then
-            sudo debugfs -R \
-              "rdump / $GITHUB_WORKSPACE/work/vendor" \
-              work/vendor.img \
-              > output/vendor_extracao.log 2>&1
-          else
-            echo "vendor.img ausente." \
-              > output/vendor_extracao.log
-          fi
+            if [ ! -s "$IMG" ]; then
+              echo "Imagem $PART ausente." \
+                > "work/output/${PART}_extracao.log"
+              continue
+            fi
 
-          # Corrige arquivos criados pelo debugfs como root.
-          sudo chown -R "$(id -u):$(id -g)" \
-            work/system work/vendor 2>/dev/null || true
+            file "$IMG" \
+              > "work/output/${PART}_formato.txt" 2>&1
 
-          chmod -R u+rwX work/system work/vendor \
-            2>/dev/null || true
+            sudo debugfs -R "rdump / $DEST" "$IMG" \
+              > "work/output/${PART}_extracao.log" 2>&1
 
-          echo "Permissões corrigidas."
-          ls -ld work/system work/vendor
+            sudo chown -R "$(id -u):$(id -g)" "$DEST"
+            chmod -R u+rwX "$DEST"
 
-      - name: Extrair BOOT, kernel, ramdisk e DTB
+            # Verificação somente de leitura.
+            # Não corrigir nem modificar a imagem original.
+            sudo e2fsck -fn "$IMG" \
+              > "work/output/${PART}_e2fsck.txt" 2>&1
+            echo $? > "work/output/${PART}_e2fsck_exit.txt"
+
+            sudo dumpe2fs -h "$IMG" \
+              > "work/output/${PART}_dumpe2fs.txt" 2>&1
+          done
+
+          exit 0
+
+      - name: Extrair informações do BOOT e kernel
+        shell: bash
         run: |
           set +e
 
-          mkdir -p work/boot
+          BOOT="$(find work/release -type f -iname boot.img -print -quit)"
 
-          if [ ! -s firmware/boot.img ]; then
+          if [ -z "$BOOT" ]; then
             echo "boot.img não encontrado." \
-              > output/boot_extracao.log
+              > work/output/boot_extracao.log
             exit 0
           fi
+
+          cp "$BOOT" work/boot.img
 
           git clone --depth 1 \
             https://android.googlesource.com/platform/system/tools/mkbootimg \
             work/mkbootimg \
-            > output/mkbootimg_download.log 2>&1
+            > work/output/mkbootimg_download.log 2>&1
 
-          if [ -f work/mkbootimg/unpack_bootimg.py ]; then
+          python3 work/mkbootimg/unpack_bootimg.py \
+            --boot_img work/boot.img \
+            --out work/boot \
+            > work/output/boot_extracao.log 2>&1
 
-            python3 work/mkbootimg/unpack_bootimg.py \
-              --boot_img firmware/boot.img \
-              --out work/boot \
-              > output/boot_extracao.log 2>&1
-
-          else
-            echo "unpack_bootimg.py não encontrado." \
-              > output/boot_extracao.log
-          fi
-
-          find work/boot -type f \
-            -printf '%p | %s bytes\n' \
-            > output/inventario_boot.txt
-
-          # Tenta extrair a configuração embutida no kernel.
-          curl -L --fail \
-            https://raw.githubusercontent.com/torvalds/linux/v4.9/scripts/extract-ikconfig \
-            -o work/extract-ikconfig \
-            > output/ikconfig_download.log 2>&1
-
-          chmod +x work/extract-ikconfig 2>/dev/null || true
-
-          KERNEL=""
-
-          for candidate in work/boot/kernel work/boot/boot.img-kernel; do
-            if [ -s "$candidate" ]; then
-              KERNEL="$candidate"
-              break
-            fi
-          done
+          KERNEL="$(find work/boot -maxdepth 1 -type f \
+            \( -name kernel -o -name 'kernel*' \) -print -quit)"
 
           if [ -n "$KERNEL" ]; then
-            work/extract-ikconfig "$KERNEL" \
-              > output/kernel.config 2>/dev/null
+            curl -fsSL \
+              https://raw.githubusercontent.com/torvalds/linux/master/scripts/extract-ikconfig \
+              -o work/extract-ikconfig
 
-            if [ ! -s output/kernel.config ]; then
-              echo "IKCONFIG não encontrado no kernel." \
-                > output/kernel.config
+            chmod +x work/extract-ikconfig
+
+            work/extract-ikconfig "$KERNEL" \
+              > work/kernel.config 2> work/output/ikconfig.log
+
+            if [ -s work/kernel.config ]; then
+              cp work/kernel.config work/output/kernel.config
             fi
-          else
-            echo "Arquivo do kernel não localizado." \
-              > output/kernel.config
           fi
 
-          # Converte DTBs encontrados para DTS.
-          find work/boot -type f -name "*.dtb" | while read -r dtb; do
-            dtc -I dtb -O dts "$dtb" \
-              -o "output/$(basename "$dtb").dts" \
-              2>/dev/null || true
-          done
+          exit 0
 
-      - name: Baixar GSI CAOS opcional
-        if: ${{ inputs.caos_url != '' }}
+      - name: Baixar matriz oficial Android 10 FCM 4
+        shell: bash
         run: |
           set +e
 
-          curl -L --fail --retry 2 \
-            "${{ inputs.caos_url }}" \
-            -o work/caos_download \
-            > output/caos_download.log 2>&1
+          URL="https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/android10-release/compatibility_matrices/compatibility_matrix.4.xml?format=TEXT"
 
-          if [ ! -s work/caos_download ]; then
-            echo "Falha no download da GSI CAOS." \
-              > output/caos_status.txt
+          curl -fL "$URL" \
+            -o work/output/fcm4.base64 \
+            > work/output/fcm4_download.log 2>&1
+
+          if [ -s work/output/fcm4.base64 ]; then
+            base64 -d work/output/fcm4.base64 \
+              > work/output/compatibility_matrix_android10.xml 2>/dev/null
+
+            xmllint --noout \
+              work/output/compatibility_matrix_android10.xml \
+              2> work/output/fcm4_xml_check.log
+
+            if [ $? -ne 0 ]; then
+              rm -f work/output/compatibility_matrix_android10.xml
+            fi
+          fi
+
+          exit 0
+
+      - name: Baixar CAOS opcional
+        shell: bash
+        env:
+          CAOS_URL: ${{ inputs.caos_url }}
+        run: |
+          set +e
+
+          if [ -z "$CAOS_URL" ]; then
+            echo "Nenhuma URL CAOS fornecida." \
+              > work/output/caos.log
             exit 0
           fi
 
-          file work/caos_download \
-            > output/caos_tipo.txt
+          curl -fL --retry 3 "$CAOS_URL" \
+            -o work/caos_download \
+            > work/output/caos.log 2>&1
 
-          mkdir -p work/caos_extract
-
-          if file work/caos_download | grep -qi "XZ"; then
-            xz -dkf work/caos_download \
-              > output/caos_descompactacao.log 2>&1
-
-            if [ -s work/caos_download.out ]; then
-              cp work/caos_download.out work/caos.img
-            fi
-
-          elif file work/caos_download | grep -qi "Zip archive"; then
-            unzip -o work/caos_download \
-              -d work/caos_extract \
-              > output/caos_descompactacao.log 2>&1
-
-            find work/caos_extract -type f \
-              \( -name "*.img" -o -name "*.raw" \) \
-              -exec cp {} work/caos.img \; -quit
-
-          else
-            cp work/caos_download work/caos.img
+          if [ ! -s work/caos_download ]; then
+            echo "Download CAOS não concluído."
+            exit 0
           fi
 
-          if [ -s work/caos.img ]; then
-            echo "Arquivo CAOS disponível para análise." \
-              > output/caos_status.txt
+          mkdir -p work/caos
+
+          if file work/caos_download | grep -qi 'XZ compressed'; then
+            xz -dc work/caos_download > work/caos/caos.img
+          elif file work/caos_download | grep -qi 'gzip compressed'; then
+            gzip -dc work/caos_download > work/caos/caos.img
+          elif file work/caos_download | grep -qi 'bzip2 compressed'; then
+            bzip2 -dc work/caos_download > work/caos/caos.img
+          elif file work/caos_download | grep -qi 'Zip archive'; then
+            unzip -o work/caos_download -d work/caos
           else
-            echo "Imagem CAOS não foi identificada." \
-              > output/caos_status.txt
+            cp work/caos_download work/caos/caos.img
           fi
 
-      - name: Executar auditoria técnica
+          find work/caos -type f -exec file {} \; \
+            > work/output/caos_formato.txt
+
+          exit 0
+
+      - name: Executar auditoria técnica completa
+        shell: bash
         run: |
           cat > work/auditoria.py <<'PY'
           import os
           import re
           import json
           import subprocess
-          from pathlib import Path
           import xml.etree.ElementTree as ET
+          from pathlib import Path
 
-          OUT = Path("output")
-          OUT.mkdir(exist_ok=True)
-          report = []
+          OUT = Path("work/output")
+          REPORT = OUT / "RELATORIO_COMPLETO_PAW_OS.txt"
+          lines = []
 
-          def add(title, value=""):
-              report.append("\n===== " + title + " =====")
-              if value:
-                  report.append(str(value))
+          def add(text=""):
+              lines.append(str(text))
 
-          def run(args, timeout=90):
+          def read(path):
+              try:
+                  return Path(path).read_text(errors="ignore")
+              except Exception:
+                  return ""
+
+          def run(args):
               try:
                   p = subprocess.run(
-                      args,
-                      capture_output=True,
-                      text=True,
-                      timeout=timeout
+                      args, stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                      text=True, errors="ignore", timeout=120
                   )
-                  return p.stdout + p.stderr
+                  return p.stdout
               except Exception as e:
-                  return "ERRO: " + str(e)
+                  return str(e)
 
-          def bytes_text(n):
+          def size_text(value):
               return (
-                  f"{n:,} bytes | "
-                  f"{n / 1000**3:.3f} GB | "
-                  f"{n / 1024**3:.3f} GiB"
+                  f"{value:,} bytes | "
+                  f"{value / 1_000_000:.3f} GB | "
+                  f"{value / 1024**3:.3f} GiB"
               )
 
-          def image_info(path, title):
-              p = Path(path)
-
-              if not p.is_file():
-                  add(title, "Imagem não encontrada.")
-                  return
-
-              raw_size = p.stat().st_size
-
-              add(title + " - TAMANHO DO ARQUIVO",
-                  bytes_text(raw_size))
-
-              add(title + " - FORMATO",
-                  run(["file", str(p)]))
-
-              result = run(["dumpe2fs", "-h", str(p)])
-              fields = {}
-
-              for line in result.splitlines():
-                  if ":" in line:
-                      k, v = line.split(":", 1)
-                      fields[k.strip()] = v.strip()
-
-              try:
-                  block_size = int(fields["Block size"])
-                  blocks = int(fields["Block count"])
-                  free = int(fields["Free blocks"])
-
-                  total = block_size * blocks
-                  used = block_size * (blocks - free)
-                  free_bytes = block_size * free
-
-                  details = (
-                      f"Blocos totais: {blocks}\n"
-                      f"Blocos livres: {free}\n"
-                      f"Tamanho do bloco: {block_size} bytes\n"
-                      f"Capacidade do filesystem: {bytes_text(total)}\n"
-                      f"Espaço ocupado estimado: {bytes_text(used)}\n"
-                      f"Espaço livre estimado: {bytes_text(free_bytes)}\n"
-                      f"Tamanho bruto do arquivo: {bytes_text(raw_size)}"
-                  )
-
-                  add(title + " - USO REAL DO FILESYSTEM", details)
-
-              except Exception:
-                  add(title + " - FILESYSTEM",
-                      "Não foi possível interpretar os blocos ext4. "
-                      "A imagem pode ser sparse, inválida ou outro formato.\n"
-                      + result[:5000])
-
-              if "Filesystem state" in fields:
-                  add(title + " - ESTADO",
-                      fields["Filesystem state"])
-
-              # Não altera a imagem; apenas verifica.
-              check = run(["e2fsck", "-fn", str(p)], timeout=180)
-              (OUT / (p.stem + "_e2fsck.txt")).write_text(
-                  check, encoding="utf-8", errors="replace"
-              )
-
-          def inventory(directory, title):
-              root = Path(directory)
-
+          def inventory(root):
+              root = Path(root)
+              count = 0
+              total = 0
               if not root.exists():
-                  add(title, "Diretório não encontrado.")
-                  return
-
-              files = []
-              logical_size = 0
-
+                  return count, total
               for p in root.rglob("*"):
                   try:
-                      if p.is_file():
-                          files.append(p)
-                          logical_size += p.stat().st_size
-                  except (PermissionError, OSError):
-                      continue
+                      if p.is_file() and not p.is_symlink():
+                          count += 1
+                          total += p.stat().st_size
+                  except Exception:
+                      pass
+              return count, total
 
-              details = (
-                  f"Arquivos encontrados: {len(files)}\n"
-                  f"Soma dos tamanhos lógicos: {bytes_text(logical_size)}\n"
-                  "A soma dos arquivos extraídos não é igual necessariamente "
-                  "aos blocos ocupados no filesystem original."
-              )
+          def filesystem(part):
+              add(f"\n===== FILESYSTEM {part.upper()} =====")
+              img = Path(f"work/{part}.img")
+              if not img.exists():
+                  add("Imagem não encontrada.")
+                  return
 
-              add("INVENTÁRIO " + title, details)
+              add("Tamanho bruto: " + size_text(img.stat().st_size))
+              add("Formato: " + run(["file", str(img)]).strip())
 
-              with (OUT / f"inventario_{title.lower()}.txt").open(
-                  "w", encoding="utf-8"
-              ) as f:
-                  for p in files:
-                      try:
-                          f.write(
-                              f"{p} | {p.stat().st_size} bytes\n"
-                          )
-                      except OSError:
-                          pass
+              info = read(OUT / f"{part}_dumpe2fs.txt")
+              fields = {}
+              for key in [
+                  "Filesystem state", "Block count",
+                  "Free blocks", "Block size",
+                  "Inode count", "Free inodes",
+                  "Filesystem features", "Filesystem UUID"
+              ]:
+                  m = re.search(
+                      rf"^{re.escape(key)}:\s*(.+)$",
+                      info, re.M
+                  )
+                  if m:
+                      fields[key] = m.group(1).strip()
 
-          def properties():
-              found = {}
-              wanted = [
-                  "ro.build.version.release",
-                  "ro.build.version.sdk",
-                  "ro.build.fingerprint",
-                  "ro.treble.enabled",
-                  "ro.product.cpu.abi",
-                  "ro.product.board",
-                  "ro.board.platform",
-                  "ro.product.firmware",
-                  "ro.config.low_ram",
-                  "ro.product.first_api_level"
-              ]
+              for k, v in fields.items():
+                  add(f"{k}: {v}")
 
-              for root in [Path("work/system"), Path("work/vendor")]:
-                  if not root.exists():
-                      continue
+              try:
+                  blocks = int(fields.get("Block count", "0"))
+                  free = int(fields.get("Free blocks", "0"))
+                  block_size = int(fields.get("Block size", "0"))
+                  if blocks and block_size:
+                      total = blocks * block_size
+                      free_bytes = free * block_size
+                      add("Capacidade filesystem: " + size_text(total))
+                      add("Espaço livre estimado: " + size_text(free_bytes))
+                      add("Espaço ocupado estimado: " +
+                          size_text(total - free_bytes))
+              except Exception:
+                  add("Não foi possível calcular os blocos.")
 
-                  for p in root.rglob("build.prop"):
-                      try:
-                          for line in p.read_text(
-                              errors="ignore"
-                          ).splitlines():
-                              if "=" in line:
-                                  k, v = line.split("=", 1)
-                                  if k in wanted:
-                                      found[k] = v
-                      except (PermissionError, OSError) as e:
-                          add("AVISO DE LEITURA", f"{p}: {e}")
+              fsck = read(OUT / f"{part}_e2fsck.txt")
+              code = read(OUT / f"{part}_e2fsck_exit.txt").strip()
+              add("Código de saída e2fsck: " + (code or "não disponível"))
 
-              add("PROPRIEDADES ANDROID",
-                  json.dumps(found, indent=2, ensure_ascii=False)
-                  if found else "Nenhuma propriedade encontrada.")
+              if "WARNING:" in fsck or "ERROR:" in fsck:
+                  add("Resultado e2fsck: INCONSISTÊNCIAS OU AVISOS DETECTADOS")
+              elif code == "0":
+                  add("Resultado e2fsck: nenhuma inconsistência reportada")
+              else:
+                  add("Resultado e2fsck: INCONCLUSIVO")
 
-          def vintf():
-              base = Path("work/vendor")
-              xmls = (
-                  list(base.rglob("manifest.xml")) +
-                  list(base.rglob("compatibility_matrix.xml"))
-              )
+              add("Estado do superbloco: " +
+                  fields.get("Filesystem state", "não identificado"))
+              add("Nota: estado do superbloco e resultado do e2fsck são verificações diferentes.")
 
-              names = set()
-              rows = []
+          add("===== PAW OS - AUDITORIA TÉCNICA =====")
+          add("Dispositivo: Multilaser M7S Plus ML-JI08")
+          add("Plataforma esperada: Allwinner A50 / sun8iw15p1")
+          add("Firmware esperado: V22_20220108")
+          add("Kernel esperado: Linux 4.9.56")
+          add("")
 
-              for p in sorted(set(xmls)):
+          for part in ["system", "vendor"]:
+              filesystem(part)
+              count, total = inventory(f"work/{part}")
+              add(f"\n===== INVENTÁRIO {part.upper()} =====")
+              add(f"Arquivos encontrados: {count}")
+              add("Tamanho lógico somado: " + size_text(total))
+
+          add("\n===== PROPRIEDADES ANDROID =====")
+          props = {}
+          for root in ["work/system", "work/vendor"]:
+              for p in Path(root).rglob("build.prop"):
                   try:
-                      root = ET.parse(p).getroot()
-                  except Exception as e:
-                      rows.append(f"{p}: XML inválido: {e}")
-                      continue
+                      for line in p.read_text(errors="ignore").splitlines():
+                          if "=" in line and not line.strip().startswith("#"):
+                              k, v = line.split("=", 1)
+                              props[k.strip()] = v.strip()
+                  except Exception:
+                      pass
 
-                  entries = []
+          keys = [
+              "ro.build.version.release",
+              "ro.build.version.sdk",
+              "ro.product.board",
+              "ro.board.platform",
+              "ro.product.firmware",
+              "ro.product.first_api_level",
+              "ro.config.low_ram",
+              "ro.treble.enabled",
+              "ro.build.fingerprint"
+          ]
+          for k in keys:
+              add(f"{k} = {props.get(k, 'não encontrado')}")
 
+          add("\n===== VINTF E HALS =====")
+
+          def xml_hals(path):
+              result = {}
+              if not Path(path).exists():
+                  return result
+              try:
+                  root = ET.parse(path).getroot()
                   for hal in root.iter():
                       if hal.tag.split("}")[-1] != "hal":
                           continue
-
                       name = ""
                       versions = []
-                      interfaces = []
-
+                      instances = []
                       for child in list(hal):
                           tag = child.tag.split("}")[-1]
-
                           if tag == "name":
                               name = (child.text or "").strip()
-
                           elif tag == "version":
-                              versions.append(
-                                  (child.text or "").strip()
-                              )
-
+                              versions.append((child.text or "").strip())
+                          elif tag == "fqname":
+                              instances.append((child.text or "").strip())
                           elif tag == "interface":
-                              interface_name = ""
-                              instances = []
-
-                              for sub in list(child):
-                                  subtag = sub.tag.split("}")[-1]
-
-                                  if subtag == "name":
-                                      interface_name = (
-                                          sub.text or ""
-                                      ).strip()
-
-                                  elif subtag == "instance":
+                              for item in child:
+                                  if item.tag.split("}")[-1] == "instance":
                                       instances.append(
-                                          (sub.text or "").strip()
+                                          (item.text or "").strip()
                                       )
-
-                              interfaces.append({
-                                  "interface": interface_name,
-                                  "instances": instances
-                              })
-
                       if name:
-                          names.add(name)
-                          entries.append({
-                              "name": name,
+                          result.setdefault(name, []).append({
                               "versions": versions,
-                              "interfaces": interfaces
+                              "instances": instances
                           })
+              except Exception as e:
+                  add(f"Erro lendo {path}: {e}")
+              return result
 
-                  rows.append(
-                      f"\nArquivo: {p}\n" +
-                      json.dumps(entries, indent=2, ensure_ascii=False)
-                  )
+          manifest = xml_hals("work/vendor/manifest.xml")
+          matrix = xml_hals("work/vendor/compatibility_matrix.xml")
+          fcm4 = xml_hals(
+              "work/output/compatibility_matrix_android10.xml"
+          )
 
-              add("VINTF - ARQUIVOS E HALS",
-                  f"XML encontrados: {len(set(xmls))}\n"
-                  f"Nomes de HAL encontrados: {len(names)}\n" +
-                  "\n".join(rows))
+          add(f"HALs no manifesto VENDOR: {len(manifest)}")
+          add(f"HALs na matriz VENDOR: {len(matrix)}")
+          add(f"HALs na matriz Android 10 FCM4: {len(fcm4)}")
 
-              add("VINTF - COMPATIBILIDADE",
-                  "A lista de nomes não comprova compatibilidade. "
-                  "É necessário validar versões, instâncias, interfaces, "
-                  "requisitos e executar o checkvintf oficial. "
-                  "Sem essa validação, o resultado permanece INCONCLUSIVO.")
+          if manifest and fcm4:
+              common = sorted(set(manifest) & set(fcm4))
+              missing = sorted(set(fcm4) - set(manifest))
+              add(f"HALs com nomes coincidentes: {len(common)}")
+              add("HALs da matriz FCM4 sem nome correspondente no manifesto:")
+              for name in missing[:80]:
+                  add("  " + name)
+              add("A comparação por nome não valida versões, instâncias, "
+                  "requisitos opcionais ou compatibilidade VINTF completa.")
+          else:
+              add("Comparação Android 10: INCONCLUSIVA; arquivos ausentes.")
 
-          def modules():
-              mods = list(Path("work/vendor").rglob("*.ko"))
-              results = []
+          checkvintf = run(["bash", "-lc", "command -v checkvintf"])
+          if checkvintf.strip():
+              add("Ferramenta checkvintf encontrada: " + checkvintf.strip())
+          else:
+              add("checkvintf oficial não disponível neste runner.")
+              add("Não foi realizada validação VINTF oficial.")
 
-              for p in mods:
-                  vermagic = run([
-                      "modinfo", "-F", "vermagic", str(p)
-                  ]).strip()
+          add("\n===== MÓDULOS DO KERNEL =====")
+          modules = list(Path("work/vendor").rglob("*.ko"))
+          add(f"Módulos encontrados: {len(modules)}")
 
-                  depends = run([
-                      "modinfo", "-F", "depends", str(p)
-                  ]).strip()
+          module_data = []
+          vermagic_ok = 0
+          vermagic_missing = 0
+          for mod in modules:
+              vermagic = run(["modinfo", "-F", "vermagic", str(mod)]).strip()
+              depends = run(["modinfo", "-F", "depends", str(mod)]).strip()
+              arch = run(["file", str(mod)]).strip()
+              if vermagic.startswith("4.9.56"):
+                  vermagic_ok += 1
+              if not vermagic or "modinfo:" in vermagic:
+                  vermagic_missing += 1
 
-                  results.append({
-                      "arquivo": str(p),
-                      "vermagic": vermagic or "não identificado",
-                      "dependencias": depends or "não identificadas"
-                  })
+              module_data.append({
+                  "arquivo": str(mod),
+                  "vermagic": vermagic,
+                  "dependencias": depends,
+                  "formato": arch
+              })
 
-              good = sum(
-                  1 for x in results
-                  if x["vermagic"].startswith("4.9.56")
-              )
+              add(f"\n{mod}")
+              add("  vermagic: " + (vermagic or "não identificado"))
+              add("  dependências: " + (depends or "nenhuma informada"))
+              add("  formato: " + arch)
 
-              add("MÓDULOS DO KERNEL",
-                  f"Total: {len(mods)}\n"
-                  f"Vermagic 4.9.56: {good}/{len(mods)}\n" +
-                  json.dumps(results, indent=2, ensure_ascii=False))
+          add(f"\nMódulos com vermagic iniciado por 4.9.56: {vermagic_ok}")
+          add(f"Módulos sem vermagic legível: {vermagic_missing}")
+          (OUT / "modulos_detalhados.json").write_text(
+              json.dumps(module_data, indent=2)
+          )
 
-              (OUT / "modulos_detalhados.json").write_text(
-                  json.dumps(results, indent=2, ensure_ascii=False),
-                  encoding="utf-8"
-              )
-
-              add("LIMITAÇÃO DOS MÓDULOS",
-                  "Vermagic semelhante não comprova compatibilidade total. "
-                  "É necessário verificar símbolos, CRCs, dependências "
-                  "e funcionamento no kernel real.")
-
-          def graphics():
-              patterns = [
-                  "*mali*.so",
-                  "*EGL*.so",
-                  "*GLES*.so",
-                  "*gralloc*.so",
-                  "*hwcomposer*.so",
-                  "*mali*.ko"
-              ]
-
-              found = set()
-
-              for root in [
-                  Path("work/system"),
-                  Path("work/vendor")
-              ]:
-                  for pattern in patterns:
-                      found.update(root.rglob(pattern))
-
-              rows = []
-
-              for p in sorted(found):
-                  rows.append(
-                      f"{p}\n{run(['file', str(p)]).strip()}"
-                  )
-
-              add("GPU E COMPONENTES GRÁFICOS",
-                  "\n".join(rows) if rows else
-                  "Nenhum componente localizado.")
-
-          def fstab():
-              files = []
-
-              for root in [
-                  Path("work/system"),
-                  Path("work/vendor")
-              ]:
-                  files.extend(root.rglob("fstab*"))
-
-              rows = []
-
-              for p in sorted(set(files)):
-                  try:
-                      rows.append(
-                          f"\n--- {p} ---\n" +
-                          p.read_text(errors="ignore")
-                      )
-                  except (PermissionError, OSError) as e:
-                      rows.append(f"{p}: {e}")
-
-              add("FSTAB E MONTAGEM DE PARTIÇÕES",
-                  "\n".join(rows) if rows else
-                  "Nenhum fstab encontrado.")
-
-              add("LIMITAÇÃO DO MAPA DE PARTIÇÕES",
-                  "O fstab não informa necessariamente o tamanho físico "
-                  "de cada partição. O tamanho real da partição SYSTEM "
-                  "continua pendente se o mapa físico não estiver disponível.")
-
-          def kernel():
-              p = OUT / "kernel.config"
-
-              if not p.exists():
-                  add("KERNEL", "Configuração não extraída.")
-                  return
-
-              config = p.read_text(errors="ignore")
-
-              wanted = [
+          config = read("work/output/kernel.config")
+          add("\n===== CONFIGURAÇÃO DO KERNEL =====")
+          if config:
+              for key in [
                   "CONFIG_ARCH_SUN8IW15P1",
-                  "CONFIG_ARM=",
-                  "CONFIG_ARM64",
+                  "CONFIG_ARM",
                   "CONFIG_MODULES",
                   "CONFIG_MODVERSIONS",
                   "CONFIG_IKCONFIG",
                   "CONFIG_ANDROID_BINDER_IPC",
                   "CONFIG_ZRAM",
                   "CONFIG_SECURITY_SELINUX",
-                  "CONFIG_DRM",
-                  "CONFIG_SUNXI_GPU_TYPE",
-                  "CONFIG_MALI"
-              ]
-
-              rows = []
-
-              for key in wanted:
-                  matches = [
-                      line for line in config.splitlines()
-                      if line.startswith(key)
+                  "CONFIG_DRM"
+              ]:
+                  found = [
+                      x for x in config.splitlines()
+                      if x.startswith(key + "=") or
+                      x == "# " + key + " is not set"
                   ]
+                  add(found[0] if found else key + ": não encontrado")
+          else:
+              add("kernel.config não foi extraído.")
 
-                  rows.extend(
-                      matches or [key + " não encontrado"]
-                  )
-
-              add("CONFIGURAÇÃO DO KERNEL", "\n".join(rows))
-
-          def boot():
-              p = Path("firmware/boot.img")
-
-              if not p.exists():
-                  add("BOOT", "boot.img não encontrado.")
-                  return
-
-              add("BOOT ORIGINAL",
-                  f"Tamanho: {bytes_text(p.stat().st_size)}\n" +
-                  run(["file", str(p)]))
-
-              log = OUT / "boot_extracao.log"
-
-              if log.exists():
-                  add("LOG DA EXTRAÇÃO DO BOOT",
-                      log.read_text(errors="ignore"))
-
-              inventory("work/boot", "BOOT_EXTRAIDO")
-
-          def partition_metadata():
-              roots = [
-                  Path("firmware"),
-                  Path("work/boot")
-              ]
-
-              candidates = []
-
-              for root in roots:
-                  if not root.exists():
-                      continue
-
-                  for p in root.rglob("*"):
-                      if not p.is_file():
-                          continue
-
-                      name = p.name.lower()
-
-                      if any(x in name for x in [
-                          "partition",
-                          "sys_config",
-                          "sunxi",
-                          "toc"
-                      ]):
-                          candidates.append(p)
-
-              rows = []
-
-              for p in candidates:
-                  rows.append(
-                      f"{p} | {p.stat().st_size} bytes"
-                  )
-
-                  if p.suffix.lower() in [".fex", ".cfg"]:
-                      try:
-                          rows.append(
-                              p.read_text(errors="ignore")[:8000]
-                          )
-                      except Exception:
-                          pass
-
-              add("MAPA E METADADOS DE PARTIÇÕES",
-                  "\n".join(rows) if rows else
-                  "Nenhum mapa físico de partições identificado.")
-
-          def security_and_init():
-              roots = [
-                  Path("work/system"),
-                  Path("work/vendor")
-              ]
-
-              rc = []
-              policies = []
-              contexts = []
-
-              for root in roots:
-                  rc.extend(root.rglob("*.rc"))
-                  policies.extend(root.rglob("sepolicy"))
-                  policies.extend(root.rglob("*.cil"))
-                  contexts.extend(root.rglob("*file_contexts*"))
-
-              add("INIT E SELINUX",
-                  f"Scripts init .rc: {len(set(rc))}\n"
-                  f"Arquivos de policy: {len(set(policies))}\n"
-                  f"Arquivos file_contexts: {len(set(contexts))}\n"
-                  "A presença desses arquivos não comprova que a policy "
-                  "seja compatível com Android 10.")
-
-          def caos():
-              p = Path("work/caos.img")
-
-              if not p.exists():
-                  add("GSI CAOS",
-                      "Nenhuma imagem CAOS disponível para análise.")
-                  return
-
-              image_info(str(p), "IMAGEM GSI CAOS")
-
-          add("PAW OS - AUDITORIA GERAL COMPLETA",
-              "Multilaser M7S Plus ML-JI08\n"
-              "Plataforma esperada: Allwinner A50 / sun8iw15p1\n"
-              "Firmware esperado: V22_20220108\n"
-              "Kernel esperado: Linux 4.9.56")
-
-          try:
-              image_info("work/system.img", "SYSTEM ORIGINAL")
-          except Exception as e:
-              add("ERRO SYSTEM", e)
-
-          try:
-              image_info("work/vendor.img", "VENDOR ORIGINAL")
-          except Exception as e:
-              add("ERRO VENDOR", e)
-
-          tasks = [
-              ("INVENTÁRIO SYSTEM",
-               lambda: inventory("work/system", "SYSTEM")),
-              ("INVENTÁRIO VENDOR",
-               lambda: inventory("work/vendor", "VENDOR")),
-              ("PROPRIEDADES",
-               properties),
-              ("VINTF",
-               vintf),
-              ("MÓDULOS",
-               modules),
-              ("GRÁFICOS",
-               graphics),
-              ("FSTAB",
-               fstab),
-              ("KERNEL",
-               kernel),
-              ("BOOT",
-               boot),
-              ("PARTIÇÕES",
-               partition_metadata),
-              ("SELINUX",
-               security_and_init),
-              ("CAOS",
-               caos)
+          add("\n===== COMPONENTES GRÁFICOS =====")
+          search_names = [
+              "libGLES_mali.so", "libEGL_mali.so",
+              "libEGL.so", "libGLESv1_CM.so",
+              "libGLESv2.so", "gralloc.venus.so",
+              "hwcomposer.venus.so", "mali.ko"
           ]
+          all_files = []
+          for root in ["work/system", "work/vendor"]:
+              all_files.extend(Path(root).rglob("*"))
 
-          for name, function in tasks:
-              try:
-                  function()
-              except Exception as e:
-                  add("ERRO NA ETAPA " + name, repr(e))
+          for name in search_names:
+              matches = [
+                  str(p) for p in all_files
+                  if p.is_file() and p.name == name
+              ]
+              add(f"{name}: " + (
+                  "; ".join(matches[:8]) if matches else "não encontrado"
+              ))
 
-          add("INTERPRETAÇÃO DO ESPAÇO",
-              "O tamanho bruto de system.img não é igual ao espaço "
-              "ocupado pelos arquivos Android. O relatório separa "
-              "tamanho do arquivo, capacidade do filesystem, blocos "
-              "ocupados e blocos livres, quando disponíveis.\n"
-              "A soma dos tamanhos dos arquivos extraídos também não "
-              "deve ser confundida com o espaço ocupado no filesystem.")
+          add("\n===== DEPENDÊNCIAS DAS BIBLIOTECAS GRÁFICAS =====")
+          for name in ["libGLES_mali.so", "gralloc.venus.so",
+                       "hwcomposer.venus.so"]:
+              matches = [
+                  p for p in all_files
+                  if p.is_file() and p.name == name
+              ]
+              for p in matches[:2]:
+                  add(str(p))
+                  add(run(["readelf", "-d", str(p)]).strip())
 
-          add("LIMITES DA AUDITORIA",
-              "Esta é uma auditoria estática. Não substitui teste de boot, "
-              "touchscreen, Wi-Fi, Bluetooth, câmera, áudio e GPU.\n"
-              "A compatibilidade Android 10 permanece inconclusiva sem "
-              "validação VINTF completa.\n"
-              "A capacidade física da partição SYSTEM depende do mapa "
-              "real de partições, não apenas do fstab ou do tamanho "
-              "da imagem stock.")
+          add("\n===== FSTAB E PARTIÇÕES =====")
+          fstabs = []
+          for root in ["work/system", "work/vendor", "work/boot"]:
+              fstabs.extend(Path(root).rglob("fstab*"))
 
-          text = "\n".join(report)
+          for p in fstabs:
+              add(f"\nArquivo: {p}")
+              content = read(p)
+              for line in content.splitlines():
+                  if line.strip() and not line.strip().startswith("#"):
+                      add(line)
 
-          (OUT / "RELATORIO_COMPLETO_PAW_OS.txt").write_text(
-              text, encoding="utf-8"
+          add("O fstab não comprova sozinho o tamanho físico da partição SYSTEM.")
+          add("O mapa real de partições ainda precisa ser confirmado.")
+
+          add("\n===== INIT E CARREGAMENTO DOS MÓDULOS =====")
+          init_files = []
+          for root in ["work/system", "work/vendor"]:
+              for p in Path(root).rglob("*"):
+                  if p.is_file() and (
+                      "init" in p.name.lower() or
+                      p.suffix in [".rc", ".sh"]
+                  ):
+                      init_files.append(p)
+
+          patterns = re.compile(
+              r"(insmod|modprobe|/vendor/modules|/system/vendor/modules)"
           )
+          hits = 0
+          for p in init_files:
+              content = read(p)
+              for n, line in enumerate(content.splitlines(), 1):
+                  if patterns.search(line):
+                      add(f"{p}:{n}: {line.strip()}")
+                      hits += 1
+                      if hits >= 150:
+                          break
+              if hits >= 150:
+                  break
+          if hits == 0:
+              add("Nenhuma referência de carregamento localizada.")
 
-          print(text)
+          add("\n===== SELINUX =====")
+          policy_files = []
+          for root in ["work/system", "work/vendor"]:
+              for p in Path(root).rglob("*"):
+                  if p.is_file() and (
+                      "sepolicy" in p.name or
+                      p.name.endswith(".te") or
+                      p.name.endswith(".cil")
+                  ):
+                      policy_files.append(str(p))
+          add(f"Arquivos relacionados à policy encontrados: {len(policy_files)}")
+          for p in policy_files[:60]:
+              add(p)
+          add("A presença dos arquivos não comprova que a policy inicializa "
+              "sem conflitos no Android 10.")
+
+          add("\n===== BOOT ORIGINAL =====")
+          if Path("work/boot.img").exists():
+              add("boot.img: " + size_text(Path("work/boot.img").stat().st_size))
+              add(read("work/output/boot_extracao.log"))
+          else:
+              add("boot.img não encontrado.")
+
+          add("\n===== IMAGEM CAOS =====")
+          caos_files = list(Path("work/caos").rglob("*")) if Path("work/caos").exists() else []
+          caos_files = [p for p in caos_files if p.is_file()]
+          if caos_files:
+              for p in caos_files:
+                  add(f"{p}: {size_text(p.stat().st_size)}")
+                  add(run(["file", str(p)]).strip())
+          else:
+              add("Nenhuma imagem CAOS disponível para análise.")
+
+          add("\n===== CONCLUSÃO TÉCNICA =====")
+          add("SYSTEM e VENDOR foram avaliados separadamente.")
+          add("A presença de Treble não garante compatibilidade com Android 10.")
+          add("A comparação simplificada de HALs não substitui checkvintf.")
+          add("Vermagic igual não comprova compatibilidade completa dos módulos.")
+          add("Bibliotecas gráficas encontradas não comprovam aceleração funcional.")
+          add("Não foi realizado teste de inicialização em hardware.")
+          add("Compatibilidade Android 10: INCONCLUSIVA até validação e testes reais.")
+
+          REPORT.write_text("\n".join(lines), encoding="utf-8")
+          print(REPORT.read_text(encoding="utf-8"))
           PY
 
-          python3 work/auditoria.py
+          python3 work/auditoria.py \
+            > work/output/execucao_auditoria.log 2>&1
+
+          cat work/output/RELATORIO_COMPLETO_PAW_OS.txt
 
       - name: Criar pacote final
         if: always()
+        shell: bash
         run: |
-          mkdir -p output
+          mkdir -p work/output
 
-          echo "Arquivos gerados:"
-          find output -maxdepth 1 -type f -printf '%f\n' \
-            > output/arquivos_gerados.txt
+          find work/output -maxdepth 1 -type f \
+            -printf '%f\n' \
+            > work/output/arquivos_gerados.txt
 
-          zip -r PawOS-Auditoria-Completa.zip output
+          cd work
+          zip -r PawOS-Auditoria-Completa.zip output \
+            > /dev/null
 
-      - name: Publicar relatório
+      - name: Publicar relatório e arquivos
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: PawOS-Auditoria-Completa
-          path: PawOS-Auditoria-Completa.zip
+          path: |
+            work/PawOS-Auditoria-Completa.zip
+            work/output/
           if-no-files-found: warn
           retention-days: 30
