@@ -1,0 +1,729 @@
+
+name: Paw OS - Auditoria Completa Android 10
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  auditoria:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Preparar ambiente
+        uses: actions/checkout@v4
+
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            brotli e2fsprogs python3 python3-pip \
+            git curl binutils kmod file unzip cpio \
+            lz4 gzip xz-utils bzip2 lzop
+
+          pip install gdown
+
+      - name: Baixar arquivos da Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download firmware-v22 \
+            --repo passatempohub/PawOS-Android \
+            --pattern "vendor.new.dat.br"
+
+          gh release download firmware-v22 \
+            --repo passatempohub/PawOS-Android \
+            --pattern "vendor.transfer.list"
+
+          gh release download firmware-v22 \
+            --repo passatempohub/PawOS-Android \
+            --pattern "system.transfer.list"
+
+          gh release download firmware-v22 \
+            --repo passatempohub/PawOS-Android \
+            --pattern "boot.img"
+
+          gdown \
+            "https://drive.google.com/uc?id=1gdl72VvRJikwKyzJLN-w-c-LSJFEQHfh" \
+            -O system.new.dat.br
+
+          ls -lh
+
+      - name: Reconstruir SYSTEM e VENDOR
+        run: |
+          set -e
+
+          brotli -d -f system.new.dat.br
+          brotli -d -f vendor.new.dat.br
+
+          git clone --depth 1 \
+            https://github.com/xpirt/sdat2img.git
+
+          python3 sdat2img/sdat2img.py \
+            system.transfer.list \
+            system.new.dat \
+            system.img
+
+          python3 sdat2img/sdat2img.py \
+            vendor.transfer.list \
+            vendor.new.dat \
+            vendor.img
+
+          mkdir -p system_extraido vendor_extraido
+
+          debugfs -R "rdump / $PWD/system_extraido" system.img \
+            > system_extracao.log 2>&1 || true
+
+          debugfs -R "rdump / $PWD/vendor_extraido" vendor.img \
+            > vendor_extracao.log 2>&1 || true
+
+          test -f system_extraido/build.prop
+          test -d vendor_extraido
+
+      - name: Baixar referências oficiais Android 10
+        run: |
+          mkdir -p referencias
+
+          BASE="https://raw.githubusercontent.com/aosp-mirror/platform_hardware_interfaces/android10-release/compatibility_matrices"
+
+          for N in 1 2 3 4 5; do
+            URL="$BASE/compatibility_matrix.$N.xml"
+
+            curl -L --fail "$URL" \
+              -o "referencias/compatibility_matrix.$N.xml" \
+              || rm -f "referencias/compatibility_matrix.$N.xml"
+          done
+
+          echo "Matrizes AOSP disponíveis:"
+          ls -lh referencias/
+
+      - name: Extrair informações do BOOT
+        run: |
+          git clone --depth 1 \
+            https://android.googlesource.com/platform/system/tools/mkbootimg \
+            mkbootimg
+
+          mkdir -p boot_extraido
+
+          python3 mkbootimg/unpack_bootimg.py \
+            --boot_img boot.img \
+            --out boot_extraido
+
+          echo "Conteúdo do BOOT:"
+          find boot_extraido -maxdepth 2 -type f
+
+          curl -L --fail \
+            https://raw.githubusercontent.com/torvalds/linux/master/scripts/extract-ikconfig \
+            -o extract-ikconfig
+
+          chmod +x extract-ikconfig
+
+          if [ -f boot_extraido/kernel ]; then
+            ./extract-ikconfig boot_extraido/kernel \
+              > kernel.config || true
+          fi
+
+          if [ -s kernel.config ]; then
+            echo "Configuração do kernel extraída."
+          else
+            echo "Configuração não encontrada no BOOT."
+          fi
+
+      - name: Executar auditoria completa
+        run: |
+          cat > auditoria.py <<'PY'
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          SYSTEM = Path("system_extraido")
+          VENDOR = Path("vendor_extraido")
+          REF = Path("referencias")
+          resultados = []
+
+          def log(s=""):
+              resultados.append(str(s))
+
+          def cmd(args):
+              try:
+                  return subprocess.check_output(
+                      args, stderr=subprocess.STDOUT, text=True
+                  )
+              except Exception:
+                  return ""
+
+          def prop(nome):
+              arquivos = [
+                  SYSTEM / "build.prop",
+                  SYSTEM / "system/build.prop",
+                  VENDOR / "build.prop",
+                  VENDOR / "default.prop"
+              ]
+
+              for arquivo in arquivos:
+                  if not arquivo.exists():
+                      continue
+                  try:
+                      for linha in arquivo.read_text(
+                          errors="ignore"
+                      ).splitlines():
+                          if linha.startswith(nome + "="):
+                              return linha.split("=", 1)[1].strip()
+                  except Exception:
+                      pass
+              return ""
+
+          def xml(arquivo):
+              try:
+                  return ET.parse(arquivo).getroot()
+              except Exception:
+                  return None
+
+          def tag(el, nome):
+              for x in el:
+                  if x.tag.split("}")[-1] == nome:
+                      return x
+              return None
+
+          def valor(el, nome):
+              x = tag(el, nome)
+              return x.text.strip() if x is not None and x.text else ""
+
+          def versao(v):
+              numeros = re.findall(r"\d+", v or "")
+              return tuple(map(int, numeros)) if numeros else ()
+
+          def ler_hals(arquivo):
+              dados = {}
+              raiz = xml(arquivo)
+
+              if raiz is None:
+                  return dados
+
+              for h in raiz.iter():
+                  if h.tag.split("}")[-1] != "hal":
+                      continue
+
+                  nome = valor(h, "name")
+                  if not nome:
+                      continue
+
+                  item = {
+                      "format": h.attrib.get("format", "hidl"),
+                      "optional": h.attrib.get(
+                          "optional", "false"
+                      ).lower() == "true",
+                      "versions": [],
+                      "interfaces": []
+                  }
+
+                  for x in h:
+                      tipo = x.tag.split("}")[-1]
+
+                      if tipo == "version" and x.text:
+                          item["versions"].append(x.text.strip())
+
+                      if tipo == "interface":
+                          nome_int = valor(x, "name")
+
+                          for inst in x:
+                              if inst.tag.split("}")[-1] in (
+                                  "instance", "regex-instance"
+                              ) and inst.text:
+                                  item["interfaces"].append(
+                                      (nome_int, inst.text.strip())
+                                  )
+
+                  dados.setdefault(nome, []).append(item)
+
+              return dados
+
+          def arquivos(base, extensao):
+              return list(base.rglob("*" + extensao)) if base.exists() else []
+
+          def registrar(nome, estado, detalhe=""):
+              log(f"[{estado}] {nome}: {detalhe}")
+
+          log("PAW OS - AUDITORIA COMPLETA ANDROID 10")
+          log("Dispositivo: Multilaser M7S Plus ML-JI08")
+          log("Firmware: V22_20220108")
+          log("=" * 65)
+
+          # 1 - IDENTIDADE E TREBLE
+
+          log("\n1. SYSTEM E TREBLE")
+
+          sdk = prop("ro.build.version.sdk")
+          android = prop("ro.build.version.release")
+          treble = prop("ro.treble.enabled")
+          fingerprint = prop("ro.build.fingerprint")
+
+          log("Android original: " + (android or "desconhecido"))
+          log("SDK original: " + (sdk or "desconhecido"))
+          log("Treble: " + (treble or "desconhecido"))
+          log("Fingerprint: " + (fingerprint or "desconhecido"))
+
+          registrar(
+              "Project Treble",
+              "COMPATÍVEL" if treble == "true" else "INCONCLUSIVO",
+              "Propriedade declarada pelo SYSTEM"
+          )
+
+          log("Arquivos SYSTEM: " + str(len(list(SYSTEM.rglob("*")))))
+          log("Arquivos VENDOR: " + str(len(list(VENDOR.rglob("*")))))
+
+          # 2 - MANIFESTOS E MATRIZES
+
+          log("\n2. VINTF E FRAMEWORK COMPATIBILITY MATRIX")
+
+          manifestos = []
+          matrizes_vendor = []
+
+          for f in arquivos(VENDOR, ".xml"):
+              raiz = xml(f)
+              if raiz is None:
+                  continue
+
+              tipo = raiz.tag.split("}")[-1]
+
+              if tipo == "manifest":
+                  manifestos.append(f)
+
+              if tipo == "compatibility-matrix":
+                  matrizes_vendor.append(f)
+
+          manifestos_system = []
+          matrizes_system = []
+
+          for f in arquivos(SYSTEM, ".xml"):
+              raiz = xml(f)
+              if raiz is None:
+                  continue
+
+              tipo = raiz.tag.split("}")[-1]
+
+              if tipo == "manifest":
+                  manifestos_system.append(f)
+
+              if tipo == "compatibility-matrix":
+                  matrizes_system.append(f)
+
+          log("Manifestos VENDOR: " + str(len(manifestos)))
+          log("Matrizes VENDOR: " + str(len(matrizes_vendor)))
+          log("Manifestos SYSTEM: " + str(len(manifestos_system)))
+          log("Matrizes SYSTEM: " + str(len(matrizes_system)))
+
+          if not manifestos:
+              registrar("Manifesto VENDOR", "INCONCLUSIVO",
+                        "Manifesto não encontrado")
+
+          if not matrizes_vendor:
+              registrar("Matriz VENDOR", "INCONCLUSIVO",
+                        "Matriz não encontrada")
+
+          if not matrizes_system:
+              registrar("Matriz SYSTEM", "INCONCLUSIVO",
+                        "Matriz não encontrada")
+
+          manifest_vendor = {}
+          matrix_vendor = {}
+          manifest_system = {}
+          matrix_system = {}
+
+          for f in manifestos:
+              dados = ler_hals(f)
+              for n, itens in dados.items():
+                  manifest_vendor.setdefault(n, []).extend(itens)
+
+          for f in matrizes_vendor:
+              dados = ler_hals(f)
+              for n, itens in dados.items():
+                  matrix_vendor.setdefault(n, []).extend(itens)
+
+          for f in manifestos_system:
+              dados = ler_hals(f)
+              for n, itens in dados.items():
+                  manifest_system.setdefault(n, []).extend(itens)
+
+          for f in matrizes_system:
+              dados = ler_hals(f)
+              for n, itens in dados.items():
+                  matrix_system.setdefault(n, []).extend(itens)
+
+          # 3 - MATRIZ ANDROID 10
+
+          log("\n3. MATRIZ OFICIAL ANDROID 10")
+
+          matriz_android10 = REF / "compatibility_matrix.5.xml"
+
+          if matriz_android10.exists():
+              matriz_aosp = ler_hals(matriz_android10)
+              registrar(
+                  "Matriz AOSP FCM 5",
+                  "ANALISADA",
+                  str(len(matriz_aosp)) + " HALs"
+              )
+          else:
+              matriz_aosp = {}
+              registrar(
+                  "Matriz AOSP FCM 5",
+                  "INCONCLUSIVO",
+                  "Matriz não foi baixada"
+              )
+
+          # 4 - COMPARAÇÃO HAL
+
+          log("\n4. COMPARAÇÃO DE HALs")
+
+          total = 0
+          atendidos = 0
+          ausentes = []
+          versoes_ruins = []
+          instancias_ruins = []
+
+          for nome, requisitos in matriz_aosp.items():
+              for req in requisitos:
+                  if req["optional"]:
+                      continue
+
+                  total += 1
+                  encontrados = manifest_vendor.get(nome, [])
+                  valido = False
+
+                  for fornecido in encontrados:
+                      if fornecido["format"] != req["format"]:
+                          continue
+
+                      if req["versions"]:
+                          ok_versao = False
+
+                          for rv in req["versions"]:
+                              for fv in fornecido["versions"]:
+                                  if versao(rv) == versao(fv):
+                                      ok_versao = True
+
+                          if not ok_versao:
+                              continue
+
+                      faltam = []
+
+                      for interface, instancia in req["interfaces"]:
+                          if (interface, instancia) not in fornecido["interfaces"]:
+                              faltam.append(interface + "/" + instancia)
+
+                      if faltam:
+                          instancias_ruins.extend(
+                              nome + ": " + x for x in faltam
+                          )
+                          continue
+
+                      valido = True
+                      break
+
+                  if valido:
+                      atendidos += 1
+                  elif not encontrados:
+                      ausentes.append(nome)
+                  else:
+                      versoes_ruins.append(nome)
+
+          log("Requisitos HAL obrigatórios: " + str(total))
+          log("Requisitos atendidos: " + str(atendidos))
+          log("HALs ausentes: " + str(len(set(ausentes))))
+          log("HALs com versão/formato divergente: " +
+              str(len(set(versoes_ruins))))
+          log("Instâncias divergentes: " +
+              str(len(set(instancias_ruins))))
+
+          for x in sorted(set(ausentes)):
+              log("HAL AUSENTE: " + x)
+
+          for x in sorted(set(versoes_ruins)):
+              log("HAL DIVERGENTE: " + x)
+
+          for x in sorted(set(instancias_ruins)):
+              log("INSTÂNCIA AUSENTE: " + x)
+
+          if total and not ausentes and not versoes_ruins and not instancias_ruins:
+              registrar("HALs FCM 5", "COMPATÍVEL",
+                        "Requisitos analisados atendidos")
+          elif total:
+              registrar("HALs FCM 5", "INCOMPATÍVEL",
+                        "Existem divergências na comparação")
+          else:
+              registrar("HALs FCM 5", "INCONCLUSIVO",
+                        "Nenhum requisito pôde ser comparado")
+
+          # 5 - MATRIZ DO VENDOR X FRAMEWORK
+
+          log("\n5. REQUISITOS DO VENDOR CONTRA FRAMEWORK")
+
+          def comparar_matriz(matriz, manifesto, titulo):
+              faltas = []
+
+              for nome, requisitos in matriz.items():
+                  for req in requisitos:
+                      if req["optional"]:
+                          continue
+
+                      fornecidos = manifesto.get(nome, [])
+                      if not fornecidos:
+                          faltas.append(nome)
+                          continue
+
+                      ok = False
+
+                      for f in fornecidos:
+                          if f["format"] != req["format"]:
+                              continue
+
+                          if req["versions"] and not any(
+                              versao(a) == versao(b)
+                              for a in req["versions"]
+                              for b in f["versions"]
+                          ):
+                              continue
+
+                          ok = True
+                          break
+
+                      if not ok:
+                          faltas.append(nome)
+
+              if faltas:
+                  registrar(titulo, "INCOMPATÍVEL",
+                            ", ".join(sorted(set(faltas))))
+              elif matriz:
+                  registrar(titulo, "COMPATÍVEL",
+                            "Requisitos analisados atendidos")
+              else:
+                  registrar(titulo, "INCONCLUSIVO",
+                            "Matriz não encontrada")
+
+          comparar_matriz(
+              matrix_vendor,
+              manifest_system,
+              "Matriz VENDOR x Manifesto SYSTEM"
+          )
+
+          # 6 - MÓDULOS DO KERNEL
+
+          log("\n6. KERNEL E MÓDULOS")
+
+          modulos = arquivos(VENDOR, ".ko")
+          vermagic_ok = 0
+
+          for m in modulos:
+              vm = cmd(["modinfo", "-F", "vermagic", str(m)]).strip()
+
+              if vm.startswith("4.9.56") and "ARMv7" in vm:
+                  vermagic_ok += 1
+              else:
+                  log("VERMAGIC DIFERENTE: " + m.name + " " + vm)
+
+          log("Módulos encontrados: " + str(len(modulos)))
+          log("Vermagic esperado: " + str(vermagic_ok))
+
+          if modulos and vermagic_ok == len(modulos):
+              registrar("Vermagic", "COMPATÍVEL",
+                        "Todos os módulos têm identificação esperada")
+          else:
+              registrar("Vermagic", "INCONCLUSIVO",
+                        "Existem módulos divergentes ou ausentes")
+
+          registrar(
+              "Símbolos e CRC do kernel",
+              "INCONCLUSIVO",
+              "Necessário vmlinux com tabela de símbolos e CRCs"
+          )
+
+          # 7 - CONFIGURAÇÃO DO KERNEL
+
+          log("\n7. CONFIGURAÇÃO DO KERNEL")
+
+          config = Path("kernel.config")
+
+          if config.exists() and config.stat().st_size:
+              conteudo = config.read_text(errors="ignore")
+
+              for chave in [
+                  "CONFIG_MODULES",
+                  "CONFIG_MODVERSIONS",
+                  "CONFIG_ARM",
+                  "CONFIG_ARM64",
+                  "CONFIG_IKCONFIG",
+                  "CONFIG_MALI",
+                  "CONFIG_DRM",
+                  "CONFIG_SECURITY_SELINUX",
+                  "CONFIG_ANDROID_BINDER_IPC",
+                  "CONFIG_ZRAM"
+              ]:
+                  encontrados = [
+                      x for x in conteudo.splitlines()
+                      if x.startswith(chave + "=") or
+                      x.startswith("# " + chave + " is not set")
+                  ]
+                  log(chave + ": " +
+                      (encontrados[0] if encontrados else "não encontrado"))
+          else:
+              registrar("Kernel config", "INCONCLUSIVO",
+                        "Configuração não extraída do BOOT")
+
+          # 8 - GRÁFICOS
+
+          log("\n8. GRÁFICOS E MALI")
+
+          graf = [
+              "lib/egl/libGLES_mali.so",
+              "lib/egl/libEGL_mali.so",
+              "lib/hw/gralloc.venus.so",
+              "lib/hw/hwcomposer.venus.so",
+              "modules/mali.ko"
+          ]
+
+          for item in graf:
+              caminho = VENDOR / item
+
+              if caminho.exists():
+                  registrar(item, "ENCONTRADO", str(caminho))
+
+                  if caminho.suffix == ".so":
+                      cab = cmd(["readelf", "-h", str(caminho)])
+                      log("Arquitetura: " +
+                          ("ARM32" if "ELF32" in cab and "ARM" in cab
+                           else "não confirmada"))
+                      deps = cmd(["readelf", "-d", str(caminho)])
+
+                      for dep in re.findall(
+                          r"Shared library: \[(.*?)\]", deps
+                      ):
+                          log("  Dependência: " + dep)
+              else:
+                  registrar(item, "AUSENTE",
+                            "Arquivo não encontrado")
+
+          # 9 - SELINUX
+
+          log("\n9. SELINUX")
+
+          politicas = (
+              list(VENDOR.rglob("*.cil")) +
+              list(VENDOR.rglob("*.te")) +
+              list(VENDOR.rglob("*.sepolicy"))
+          )
+
+          log("Arquivos de política: " + str(len(politicas)))
+
+          for nome in [
+              "etc/selinux",
+              "etc/selinux/vendor_sepolicy.cil",
+              "etc/selinux/plat_sepolicy.cil"
+          ]:
+              if (VENDOR / nome).exists() or (SYSTEM / nome).exists():
+                  log("Encontrado: " + nome)
+
+          registrar(
+              "Compatibilidade SELinux",
+              "INCONCLUSIVO",
+              "Requer compilação e validação das políticas Android 10"
+          )
+
+          # 10 - PARTIÇÕES E FSTAB
+
+          log("\n10. PARTIÇÕES E MONTAGEM")
+
+          fstats = list(VENDOR.rglob("fstab*"))
+
+          log("Arquivos fstab: " + str(len(fstats)))
+
+          for f in fstats:
+              log("FSTAB: " + str(f))
+              try:
+                  for l in f.read_text(errors="ignore").splitlines():
+                      if l.strip() and not l.strip().startswith("#"):
+                          log("  " + l.strip())
+              except Exception:
+                  pass
+
+          registrar(
+              "Layout de partições Android 10",
+              "INCONCLUSIVO",
+              "Requer análise do mapa real de partições e requisitos da ROM"
+          )
+
+          # 11 - SERVIÇOS E INIT
+
+          log("\n11. SERVIÇOS E INICIALIZAÇÃO")
+
+          scripts = (
+              list(VENDOR.rglob("*.rc")) +
+              list(SYSTEM.rglob("*.rc"))
+          )
+
+          servicos = 0
+          insmods = 0
+
+          for f in scripts:
+              try:
+                  conteudo = f.read_text(errors="ignore")
+                  servicos += len(re.findall(r"^\s*service\s+", conteudo, re.M))
+                  insmods += len(re.findall(r"\binsmod\b", conteudo))
+              except Exception:
+                  pass
+
+          log("Scripts RC: " + str(len(scripts)))
+          log("Declarações de serviços: " + str(servicos))
+          log("Comandos insmod: " + str(insmods))
+
+          # 12 - RESUMO
+
+          log("\n" + "=" * 65)
+          log("12. RESUMO FINAL")
+
+          log("Android original: " + (android or "desconhecido"))
+          log("Treble: " + (treble or "desconhecido"))
+          log("HALs analisadas: " + str(total))
+          log("HALs atendidas: " + str(atendidos))
+          log("Módulos: " + str(len(modulos)))
+          log("Vermagic correto: " + str(vermagic_ok))
+
+          log("")
+          log("LIMITAÇÕES IMPORTANTES:")
+          log("- Comparação XML não substitui checkvintf oficial.")
+          log("- A matriz FCM 5 não cobre todos os requisitos possíveis")
+          log("  de atualização de dispositivos com FCM legado.")
+          log("- A compatibilidade completa exige avaliar também")
+          log("  manifests, matrizes, níveis FCM e interfaces AIDL/HIDL.")
+          log("- CRC, SELinux, gráficos e partições exigem validações")
+          log("  adicionais quando os arquivos necessários não existem.")
+          log("- A auditoria estática não comprova inicialização.")
+
+          log("")
+          log("RESULTADO:")
+          log("Não declarar compatibilidade definitiva sem validar")
+          log("todos os itens inconclusivos e testar o sistema.")
+
+          Path("RELATORIO_PAWOS_ANDROID10.txt").write_text(
+              "\n".join(resultados), encoding="utf-8"
+          )
+
+          print("\n".join(resultados))
+          PY
+
+          python3 auditoria.py
+
+      - name: Publicar relatório
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PawOS-Auditoria-Completa-Android10
+          path: |
+            RELATORIO_PAWOS_ANDROID10.txt
+            system_extracao.log
+            vendor_extracao.log
+            kernel.config
+          if-no-files-found: warn
