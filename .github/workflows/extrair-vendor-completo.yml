@@ -1,0 +1,122 @@
+
+name: Paw OS - Extracao completa do Vendor
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract-vendor:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y brotli e2fsprogs zip python3
+
+      - name: Baixar arquivos do firmware V22
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p firmware
+
+          gh release download firmware-v22 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "vendor.new.dat.br" \
+            --pattern "vendor.transfer.list" \
+            --dir firmware
+
+          test -s firmware/vendor.new.dat.br
+          test -s firmware/vendor.transfer.list
+
+      - name: Descompactar Vendor
+        run: |
+          brotli -d -f \
+            firmware/vendor.new.dat.br \
+            -o firmware/vendor.new.dat
+
+      - name: Preparar sdat2img
+        run: |
+          git clone --depth 1 \
+            https://github.com/xpirt/sdat2img.git \
+            sdat2img
+
+      - name: Reconstruir vendor.img
+        run: |
+          python3 sdat2img/sdat2img.py \
+            firmware/vendor.transfer.list \
+            firmware/vendor.new.dat \
+            firmware/vendor.img
+
+          test -s firmware/vendor.img
+
+      - name: Extrair conteudo completo
+        run: |
+          mkdir -p PawOS-Vendor-Completo
+
+          debugfs -R \
+            "rdump / $PWD/PawOS-Vendor-Completo" \
+            firmware/vendor.img
+
+          test -d PawOS-Vendor-Completo
+
+      - name: Gerar relatorio dos componentes
+        run: |
+          REPORT="PawOS-Vendor-Completo/RELATORIO.txt"
+
+          {
+            echo "PAW OS - ANALISE COMPLETA DO VENDOR"
+            echo "Dispositivo: Multilaser M7S Plus ML-JI08"
+            echo "Firmware: V22_20220108"
+            echo "Kernel de referencia: Linux 4.9.56"
+            echo ""
+
+            echo "===== MODULOS DO KERNEL ====="
+            find PawOS-Vendor-Completo \
+              -type f -name "*.ko" -print | sort
+
+            echo ""
+            echo "===== FIRMWARE ====="
+            find PawOS-Vendor-Completo \
+              -type f \( -path "*/firmware/*" -o -path "*/etc/firmware/*" \) \
+              -print | sort
+
+            echo ""
+            echo "===== BIBLIOTECAS ====="
+            find PawOS-Vendor-Completo \
+              -type f -name "*.so" -print | sort
+
+            echo ""
+            echo "===== CONFIGURACOES DE INICIALIZACAO ====="
+            find PawOS-Vendor-Completo \
+              -type f \( -name "*.rc" -o -name "fstab*" \) \
+              -print | sort
+
+            echo ""
+            echo "===== HASH SHA256 DOS MODULOS ====="
+            find PawOS-Vendor-Completo \
+              -type f -name "*.ko" -exec sha256sum {} \;
+
+            echo ""
+            echo "===== ARQUIVOS TOTAIS ====="
+            find PawOS-Vendor-Completo -type f | wc -l
+
+          } > "$REPORT"
+
+      - name: Criar pacote ZIP
+        run: |
+          zip -qr -1 PawOS-Vendor-Completo.zip \
+            PawOS-Vendor-Completo
+
+      - name: Publicar resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: PawOS-Vendor-Completo-V22
+          path: PawOS-Vendor-Completo.zip
+          retention-days: 30
