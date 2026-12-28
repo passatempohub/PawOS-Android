@@ -12,19 +12,21 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Baixar arquivos do repositorio
+      - name: Baixar repositorio
         uses: actions/checkout@v4
 
-      - name: Preparar ambiente
+      - name: Preparar ferramentas
         run: |
           sudo apt-get update
-          sudo apt-get install -y e2fsprogs python3 curl file
+          sudo apt-get install -y brotli e2fsprogs file
           python3 -m pip install --break-system-packages gdown
 
       - name: Baixar SYSTEM do Google Drive
         run: |
           mkdir -p downloads
-          gdown "https://drive.google.com/uc?id=1gdl72VvRJikwKyzJLN-w-c-LSJFEQHfh" \
+
+          gdown --fuzzy \
+            "https://drive.google.com/file/d/1gdl72VvRJikwKyzJLN-w-c-LSJFEQHfh/view" \
             -O downloads/system.new.dat.br
 
           if [ ! -s downloads/system.new.dat.br ]; then
@@ -32,10 +34,12 @@ jobs:
             exit 1
           fi
 
-          echo "SYSTEM baixado:"
+          brotli --test downloads/system.new.dat.br
+
+          echo "Download validado:"
           ls -lh downloads/system.new.dat.br
 
-      - name: Baixar transfer list da Release
+      - name: Baixar transfer list
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -45,24 +49,50 @@ jobs:
             --dir downloads
 
           if [ ! -s downloads/system.transfer.list ]; then
-            echo "ERRO: system.transfer.list nao encontrado na Release firmware-v22."
-            echo "Confira os Assets da Release."
+            echo "ERRO: system.transfer.list nao encontrado."
             exit 1
           fi
 
+      - name: Descompactar SYSTEM
+        run: |
+          brotli --decompress \
+            --output=downloads/system.new.dat \
+            downloads/system.new.dat.br
+
+          if [ ! -s downloads/system.new.dat ]; then
+            echo "ERRO: descompactacao falhou."
+            exit 1
+          fi
+
+          echo "Arquivo DAT preparado."
+          ls -lh downloads/system.new.dat
+
+      - name: Obter conversor sdat2img
+        run: |
+          git clone --depth 1 \
+            https://github.com/xpirt/sdat2img.git \
+            tools/sdat2img
+
+          if [ ! -s tools/sdat2img/sdat2img.py ]; then
+            echo "ERRO: conversor Python nao encontrado."
+            exit 1
+          fi
+
+          head -n 1 tools/sdat2img/sdat2img.py
+
+          python3 -m py_compile tools/sdat2img/sdat2img.py
+
+          echo "Conversor validado."
+
       - name: Reconstruir imagem SYSTEM
         run: |
-          curl -L \
-            https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py \
-            -o sdat2img.py
-
-          python3 sdat2img.py \
+          python3 tools/sdat2img/sdat2img.py \
             downloads/system.transfer.list \
-            downloads/system.new.dat.br \
+            downloads/system.new.dat \
             system.img
 
           if [ ! -s system.img ]; then
-            echo "ERRO: imagem SYSTEM nao foi criada."
+            echo "ERRO: system.img nao foi criado."
             exit 1
           fi
 
@@ -76,13 +106,15 @@ jobs:
           debugfs -R "rdump / system_extraido" system.img \
             > extracao.log 2>&1
 
-          if [ ! -d system_extraido ]; then
-            echo "ERRO: extracao nao realizada."
+          TOTAL=$(find system_extraido -type f | wc -l)
+
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "ERRO: nenhum arquivo foi extraido."
+            cat extracao.log
             exit 1
           fi
 
-          echo "Extracao concluida."
-          find system_extraido -type f | wc -l
+          echo "Arquivos extraidos: $TOTAL"
 
       - name: Analisar SYSTEM original
         run: |
@@ -93,40 +125,44 @@ jobs:
           root = "system_extraido"
           report = []
 
-          def add(text=""):
-              report.append(text)
+          def add(value=""):
+              report.append(str(value))
+
+          files = []
+
+          for base, dirs, names in os.walk(root, followlinks=False):
+              for name in names:
+                  files.append(os.path.join(base, name))
 
           add("PAW OS - ANALISE DO SYSTEM ORIGINAL")
           add("Dispositivo: Multilaser M7S Plus ML-JI08")
           add("Firmware esperado: V22_20220108")
-          add("")
-
-          files = []
-          for base, dirs, names in os.walk(root):
-              for name in names:
-                  files.append(os.path.join(base, name))
+          add()
 
           add("===== 1. ESTRUTURA =====")
           add(f"Total de arquivos: {len(files)}")
 
-          for path in [
-              "system",
-              "system/vendor",
-              "system/vendor/modules",
-              "system/lib",
-              "system/lib/hw",
-              "system/etc",
-              "system/etc/init",
-              "system/bin",
-              "system/xbin"
-          ]:
+          paths = [
+              "vendor",
+              "vendor/modules",
+              "lib",
+              "lib/hw",
+              "lib/egl",
+              "etc",
+              "etc/init",
+              "bin",
+              "xbin",
+              "app",
+              "priv-app"
+          ]
+
+          for path in paths:
               full = os.path.join(root, path)
               add(f"{path}: {'EXISTE' if os.path.exists(full) else 'NAO ENCONTRADO'}")
 
-          add("")
-          add("===== 2. MODULOS E CAMINHOS =====")
+          add()
+          add("===== 2. REFERENCIAS A MODULOS =====")
 
-          module_refs = []
           patterns = [
               r"insmod",
               r"modprobe",
@@ -134,6 +170,8 @@ jobs:
               r"/vendor/modules",
               r"/system/vendor/modules"
           ]
+
+          refs = []
 
           for path in files:
               if not path.endswith((".rc", ".conf", ".sh", ".prop")):
@@ -143,22 +181,23 @@ jobs:
                   with open(path, errors="ignore") as f:
                       for number, line in enumerate(f, 1):
                           if any(re.search(p, line, re.I) for p in patterns):
-                              module_refs.append(
+                              refs.append(
                                   f"{path}:{number}: {line.strip()}"
                               )
               except OSError:
                   pass
 
-          for item in module_refs[:70]:
+          for item in refs[:60]:
               add(item)
 
-          if not module_refs:
+          if not refs:
               add("Nenhuma referencia encontrada.")
 
-          add("")
+          add()
           add("===== 3. SERVICOS ANDROID =====")
 
           services = []
+
           for path in files:
               if not path.endswith(".rc"):
                   continue
@@ -173,13 +212,13 @@ jobs:
               except OSError:
                   pass
 
-          for item in services[:60]:
+          for item in services[:50]:
               add(item)
 
           if not services:
               add("Nenhum servico encontrado.")
 
-          add("")
+          add()
           add("===== 4. HAL E BIBLIOTECAS =====")
 
           keywords = [
@@ -193,35 +232,39 @@ jobs:
               if any(k in name for k in keywords):
                   add(path)
 
-          add("")
-          add("===== 5. CONFIGURACOES IMPORTANTES =====")
+          add()
+          add("===== 5. CONFIGURACOES =====")
+
+          config_names = [
+              "build.prop",
+              "fstab.sun8iw15p1",
+              "fstab",
+              "ueventd.rc"
+          ]
 
           for path in files:
-              name = os.path.basename(path).lower()
-              if name in (
-                  "build.prop",
-                  "fstab.sun8iw15p1",
-                  "fstab",
-                  "ueventd.rc"
-              ):
-                  add(f"Arquivo encontrado: {path}")
+              if os.path.basename(path) not in config_names:
+                  continue
 
-                  try:
-                      with open(path, errors="ignore") as f:
-                          for line in f:
-                              if any(k in line.lower() for k in [
-                                  "fingerprint", "treble", "vendor",
-                                  "ro.build.version", "fstab",
-                                  "mount", "system_root"
-                              ]):
-                                  add("  " + line.strip())
-                  except OSError:
-                      pass
+              add(f"Arquivo: {path}")
 
-          add("")
-          add("===== 6. LINKS E DEPENDENCIAS =====")
+              try:
+                  with open(path, errors="ignore") as f:
+                      for line in f:
+                          if any(k in line.lower() for k in [
+                              "fingerprint", "treble", "vendor",
+                              "ro.build.version", "mount",
+                              "system_root"
+                          ]):
+                              add("  " + line.strip())
+              except OSError:
+                  pass
+
+          add()
+          add("===== 6. LINKS SIMBOLICOS =====")
 
           links = []
+
           for base, dirs, names in os.walk(root, followlinks=False):
               for name in dirs + names:
                   path = os.path.join(base, name)
@@ -230,17 +273,17 @@ jobs:
                           f"{path} -> {os.readlink(path)}"
                       )
 
-          for item in links[:60]:
+          for item in links[:50]:
               add(item)
 
           if not links:
               add("Nenhum link simbolico encontrado.")
 
-          add("")
+          add()
           add("===== RESULTADO =====")
-          add(f"Arquivos analisados: {len(files)}")
-          add(f"Referencias a modulos: {len(module_refs)}")
-          add(f"Servicos encontrados: {len(services)}")
+          add(f"Arquivos: {len(files)}")
+          add(f"Referencias a modulos: {len(refs)}")
+          add(f"Servicos: {len(services)}")
           add(f"Links simbolicos: {len(links)}")
           add("Analise concluida.")
 
