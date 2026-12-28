@@ -1,0 +1,258 @@
+
+name: Paw OS - Analisar SYSTEM Original
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analisar-system:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar arquivos do repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar ambiente
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs python3 curl file
+          python3 -m pip install --break-system-packages gdown
+
+      - name: Baixar SYSTEM do Google Drive
+        run: |
+          mkdir -p downloads
+          gdown "https://drive.google.com/uc?id=1gdl72VvRJikwKyzJLN-w-c-LSJFEQHfh" \
+            -O downloads/system.new.dat.br
+
+          if [ ! -s downloads/system.new.dat.br ]; then
+            echo "ERRO: SYSTEM nao foi baixado."
+            exit 1
+          fi
+
+          echo "SYSTEM baixado:"
+          ls -lh downloads/system.new.dat.br
+
+      - name: Baixar transfer list da Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download firmware-v22 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "system.transfer.list" \
+            --dir downloads
+
+          if [ ! -s downloads/system.transfer.list ]; then
+            echo "ERRO: system.transfer.list nao encontrado na Release firmware-v22."
+            echo "Confira os Assets da Release."
+            exit 1
+          fi
+
+      - name: Reconstruir imagem SYSTEM
+        run: |
+          curl -L \
+            https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py \
+            -o sdat2img.py
+
+          python3 sdat2img.py \
+            downloads/system.transfer.list \
+            downloads/system.new.dat.br \
+            system.img
+
+          if [ ! -s system.img ]; then
+            echo "ERRO: imagem SYSTEM nao foi criada."
+            exit 1
+          fi
+
+          file system.img
+          ls -lh system.img
+
+      - name: Extrair arquivos SYSTEM
+        run: |
+          mkdir -p system_extraido
+
+          debugfs -R "rdump / system_extraido" system.img \
+            > extracao.log 2>&1
+
+          if [ ! -d system_extraido ]; then
+            echo "ERRO: extracao nao realizada."
+            exit 1
+          fi
+
+          echo "Extracao concluida."
+          find system_extraido -type f | wc -l
+
+      - name: Analisar SYSTEM original
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+
+          root = "system_extraido"
+          report = []
+
+          def add(text=""):
+              report.append(text)
+
+          add("PAW OS - ANALISE DO SYSTEM ORIGINAL")
+          add("Dispositivo: Multilaser M7S Plus ML-JI08")
+          add("Firmware esperado: V22_20220108")
+          add("")
+
+          files = []
+          for base, dirs, names in os.walk(root):
+              for name in names:
+                  files.append(os.path.join(base, name))
+
+          add("===== 1. ESTRUTURA =====")
+          add(f"Total de arquivos: {len(files)}")
+
+          for path in [
+              "system",
+              "system/vendor",
+              "system/vendor/modules",
+              "system/lib",
+              "system/lib/hw",
+              "system/etc",
+              "system/etc/init",
+              "system/bin",
+              "system/xbin"
+          ]:
+              full = os.path.join(root, path)
+              add(f"{path}: {'EXISTE' if os.path.exists(full) else 'NAO ENCONTRADO'}")
+
+          add("")
+          add("===== 2. MODULOS E CAMINHOS =====")
+
+          module_refs = []
+          patterns = [
+              r"insmod",
+              r"modprobe",
+              r"\.ko\b",
+              r"/vendor/modules",
+              r"/system/vendor/modules"
+          ]
+
+          for path in files:
+              if not path.endswith((".rc", ".conf", ".sh", ".prop")):
+                  continue
+
+              try:
+                  with open(path, errors="ignore") as f:
+                      for number, line in enumerate(f, 1):
+                          if any(re.search(p, line, re.I) for p in patterns):
+                              module_refs.append(
+                                  f"{path}:{number}: {line.strip()}"
+                              )
+              except OSError:
+                  pass
+
+          for item in module_refs[:70]:
+              add(item)
+
+          if not module_refs:
+              add("Nenhuma referencia encontrada.")
+
+          add("")
+          add("===== 3. SERVICOS ANDROID =====")
+
+          services = []
+          for path in files:
+              if not path.endswith(".rc"):
+                  continue
+
+              try:
+                  with open(path, errors="ignore") as f:
+                      for number, line in enumerate(f, 1):
+                          if re.match(r"\s*service\s+", line):
+                              services.append(
+                                  f"{path}:{number}: {line.strip()}"
+                              )
+              except OSError:
+                  pass
+
+          for item in services[:60]:
+              add(item)
+
+          if not services:
+              add("Nenhum servico encontrado.")
+
+          add("")
+          add("===== 4. HAL E BIBLIOTECAS =====")
+
+          keywords = [
+              "audio", "camera", "graphics", "composer",
+              "gralloc", "wifi", "bluetooth", "sensors",
+              "power", "keymaster", "gatekeeper", "drm"
+          ]
+
+          for path in files:
+              name = os.path.basename(path).lower()
+              if any(k in name for k in keywords):
+                  add(path)
+
+          add("")
+          add("===== 5. CONFIGURACOES IMPORTANTES =====")
+
+          for path in files:
+              name = os.path.basename(path).lower()
+              if name in (
+                  "build.prop",
+                  "fstab.sun8iw15p1",
+                  "fstab",
+                  "ueventd.rc"
+              ):
+                  add(f"Arquivo encontrado: {path}")
+
+                  try:
+                      with open(path, errors="ignore") as f:
+                          for line in f:
+                              if any(k in line.lower() for k in [
+                                  "fingerprint", "treble", "vendor",
+                                  "ro.build.version", "fstab",
+                                  "mount", "system_root"
+                              ]):
+                                  add("  " + line.strip())
+                  except OSError:
+                      pass
+
+          add("")
+          add("===== 6. LINKS E DEPENDENCIAS =====")
+
+          links = []
+          for base, dirs, names in os.walk(root, followlinks=False):
+              for name in dirs + names:
+                  path = os.path.join(base, name)
+                  if os.path.islink(path):
+                      links.append(
+                          f"{path} -> {os.readlink(path)}"
+                      )
+
+          for item in links[:60]:
+              add(item)
+
+          if not links:
+              add("Nenhum link simbolico encontrado.")
+
+          add("")
+          add("===== RESULTADO =====")
+          add(f"Arquivos analisados: {len(files)}")
+          add(f"Referencias a modulos: {len(module_refs)}")
+          add(f"Servicos encontrados: {len(services)}")
+          add(f"Links simbolicos: {len(links)}")
+          add("Analise concluida.")
+
+          with open("PAWOS-ANALISE-SYSTEM.txt", "w") as f:
+              f.write("\n".join(report) + "\n")
+
+          print("Relatorio criado.")
+          PY
+
+      - name: Publicar relatorio
+        uses: actions/upload-artifact@v4
+        with:
+          name: PawOS-Analise-SYSTEM
+          path: PAWOS-ANALISE-SYSTEM.txt
+          if-no-files-found: error
