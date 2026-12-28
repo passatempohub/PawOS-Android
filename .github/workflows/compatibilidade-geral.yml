@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Preparar ambiente
+      - name: Baixar repositorio
         uses: actions/checkout@v4
 
       - name: Instalar ferramentas
@@ -25,15 +25,16 @@ jobs:
             gzip \
             lz4 \
             xz-utils \
+            bzip2 \
+            lzop \
             git \
             python3 \
-            python3-pip \
-            busybox-static \
-            unzip
+            kmod \
+            file
 
           pip install gdown
 
-      - name: Criar pastas
+      - name: Criar estrutura de trabalho
         run: |
           mkdir -p trabalho/system
           mkdir -p trabalho/vendor
@@ -42,18 +43,28 @@ jobs:
           mkdir -p trabalho/assets
 
       - name: Baixar SYSTEM do Google Drive
-        env:
-          DRIVE_ID: 1gdl72VvRJikwKyzJLN-w-c-LSJFEQHfh
         run: |
-          gdown "$DRIVE_ID" \
+          set -euo pipefail
+
+          echo "Baixando SYSTEM do Google Drive..."
+
+          gdown \
+            "https://drive.google.com/uc?id=1gdl72VvRJikwKyzJLN-w-c-LSJFEQHfh" \
             -O trabalho/system/system.new.dat.br
 
           test -s trabalho/system/system.new.dat.br
+
+          echo "SYSTEM baixado:"
+          ls -lh trabalho/system/system.new.dat.br
 
       - name: Baixar arquivos da Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+
+          echo "Baixando arquivos da Release firmware-v22..."
+
           gh release download firmware-v22 \
             --repo "$GITHUB_REPOSITORY" \
             --dir trabalho/assets \
@@ -62,7 +73,7 @@ jobs:
             --pattern "vendor.transfer.list" \
             --pattern "boot.img"
 
-          echo "Arquivos recebidos:"
+          echo "Arquivos encontrados:"
           ls -lh trabalho/assets
 
           test -s trabalho/assets/system.transfer.list
@@ -70,65 +81,202 @@ jobs:
           test -s trabalho/assets/vendor.transfer.list
           test -s trabalho/assets/boot.img
 
+      - name: Verificar arquivos recebidos
+        run: |
+          set -euo pipefail
+
+          echo "Verificando arquivos..."
+
+          for arquivo in \
+            trabalho/system/system.new.dat.br \
+            trabalho/assets/system.transfer.list \
+            trabalho/assets/vendor.new.dat.br \
+            trabalho/assets/vendor.transfer.list \
+            trabalho/assets/boot.img
+          do
+            if [ ! -s "$arquivo" ]; then
+              echo "ERRO: arquivo ausente ou vazio: $arquivo"
+              exit 1
+            fi
+
+            echo "OK: $arquivo"
+          done
+
       - name: Reconstruir imagens SYSTEM e VENDOR
         run: |
+          set -euo pipefail
+
           git clone --depth 1 \
             https://github.com/xpirt/sdat2img.git \
             trabalho/sdat2img
+
+          echo "Descompactando SYSTEM..."
+
+          brotli --test trabalho/system/system.new.dat.br
 
           brotli -d \
             trabalho/system/system.new.dat.br \
             -o trabalho/system/system.new.dat
 
+          echo "Descompactando VENDOR..."
+
+          brotli --test trabalho/assets/vendor.new.dat.br
+
           brotli -d \
             trabalho/assets/vendor.new.dat.br \
             -o trabalho/vendor/vendor.new.dat
+
+          test -s trabalho/system/system.new.dat
+          test -s trabalho/vendor/vendor.new.dat
+
+          echo "Reconstruindo system.img..."
 
           python3 trabalho/sdat2img/sdat2img.py \
             trabalho/assets/system.transfer.list \
             trabalho/system/system.new.dat \
             trabalho/system/system.img
 
+          echo "Reconstruindo vendor.img..."
+
           python3 trabalho/sdat2img/sdat2img.py \
             trabalho/assets/vendor.transfer.list \
             trabalho/vendor/vendor.new.dat \
             trabalho/vendor/vendor.img
 
+          test -s trabalho/system/system.img
+          test -s trabalho/vendor/vendor.img
+
+          echo "Imagens reconstruidas:"
+          ls -lh trabalho/system/system.img
+          ls -lh trabalho/vendor/vendor.img
+
+      - name: Verificar imagens EXT4
+        run: |
+          set -euo pipefail
+
+          echo "Verificando SYSTEM..."
+          file trabalho/system/system.img
+          e2fsck -fn trabalho/system/system.img
+
+          echo "Verificando VENDOR..."
+          file trabalho/vendor/vendor.img
+          e2fsck -fn trabalho/vendor/vendor.img
+
       - name: Extrair SYSTEM e VENDOR
         run: |
-          debugfs -R "rdump / $PWD/trabalho/system/extraido" \
+          set -euo pipefail
+
+          mkdir -p trabalho/system/extraido
+          mkdir -p trabalho/vendor/extraido
+
+          echo "Extraindo SYSTEM..."
+
+          debugfs -R \
+            "rdump / $PWD/trabalho/system/extraido" \
             trabalho/system/system.img
 
-          debugfs -R "rdump / $PWD/trabalho/vendor/extraido" \
+          echo "Extraindo VENDOR..."
+
+          debugfs -R \
+            "rdump / $PWD/trabalho/vendor/extraido" \
             trabalho/vendor/vendor.img
 
-      - name: Analisar BOOT e ramdisk
-        continue-on-error: true
-        run: |
-          git clone --depth 1 \
-            https://github.com/osm0sis/Android-Image-Kitchen.git \
-            trabalho/AIK
+          SYSTEM_COUNT=$(find trabalho/system/extraido \
+            -type f | wc -l)
 
-          cp trabalho/assets/boot.img trabalho/boot/boot.img
+          VENDOR_COUNT=$(find trabalho/vendor/extraido \
+            -type f | wc -l)
 
-          cd trabalho/boot
+          echo "Arquivos SYSTEM: $SYSTEM_COUNT"
+          echo "Arquivos VENDOR: $VENDOR_COUNT"
 
-          chmod +x ../AIK/unpackimg.sh
-
-          ../AIK/unpackimg.sh boot.img || true
-
-          echo "Arquivos extraídos do BOOT:"
-          find . -maxdepth 3 -type f | head -100 \
-            > ../relatorio/boot-arquivos.txt
-
-          if [ -d ramdisk ]; then
-            find ramdisk -type f \
-              \( -name "*.rc" -o -name "fstab*" \) \
-              -print
+          if [ "$SYSTEM_COUNT" -eq 0 ]; then
+            echo "ERRO: SYSTEM nao foi extraido."
+            exit 1
           fi
 
-      - name: Executar análise de compatibilidade
+          if [ "$VENDOR_COUNT" -eq 0 ]; then
+            echo "ERRO: VENDOR nao foi extraido."
+            exit 1
+          fi
+
+      - name: Extrair kernel e ramdisk do BOOT
         run: |
+          set -euo pipefail
+
+          git clone --depth 1 \
+            https://android.googlesource.com/platform/system/tools/mkbootimg \
+            trabalho/mkbootimg
+
+          mkdir -p trabalho/boot/extraido
+
+          echo "Analisando boot.img..."
+
+          file trabalho/assets/boot.img
+
+          python3 trabalho/mkbootimg/unpack_bootimg.py \
+            --boot_img trabalho/assets/boot.img \
+            --out trabalho/boot/extraido
+
+          echo "Conteudo extraido:"
+          ls -lh trabalho/boot/extraido
+
+          RAMDISK="trabalho/boot/extraido/ramdisk"
+
+          if [ -s "$RAMDISK" ]; then
+
+            echo "Detectando compressao do ramdisk..."
+
+            file "$RAMDISK"
+
+            mkdir -p trabalho/boot/ramdisk
+
+            TIPO=$(file -b "$RAMDISK")
+
+            case "$TIPO" in
+              *gzip*)
+                gzip -dc "$RAMDISK" > trabalho/boot/ramdisk.cpio
+                ;;
+              *LZ4*)
+                lz4 -dc "$RAMDISK" > trabalho/boot/ramdisk.cpio
+                ;;
+              *XZ*)
+                xz -dc "$RAMDISK" > trabalho/boot/ramdisk.cpio
+                ;;
+              *bzip2*)
+                bzip2 -dc "$RAMDISK" > trabalho/boot/ramdisk.cpio
+                ;;
+              *LZO*)
+                lzop -dc "$RAMDISK" > trabalho/boot/ramdisk.cpio
+                ;;
+              *)
+                cp "$RAMDISK" trabalho/boot/ramdisk.cpio
+                ;;
+            esac
+
+            if cpio -it < trabalho/boot/ramdisk.cpio \
+              > /dev/null 2>&1; then
+
+              cd trabalho/boot/ramdisk
+
+              cpio -idmu < ../ramdisk.cpio
+
+              cd "$GITHUB_WORKSPACE"
+
+              echo "Ramdisk extraido com sucesso."
+
+            else
+              echo "AVISO: formato CPIO nao reconhecido."
+            fi
+
+          else
+            echo "AVISO: ramdisk nao encontrado no BOOT."
+          fi
+
+      - name: Analisar compatibilidade geral
+        run: |
+          set -euo pipefail
+
           cat > trabalho/analisar.py <<'PY'
           import os
           import re
@@ -137,173 +285,188 @@ jobs:
           from pathlib import Path
 
           BASE = Path("trabalho")
+
           SYSTEM = BASE / "system/extraido"
           VENDOR = BASE / "vendor/extraido"
-          BOOT = BASE / "boot"
+          RAMDISK = BASE / "boot/ramdisk"
+          BOOT = BASE / "boot/extraido"
+
           OUT = BASE / "relatorio/PAWOS-COMPATIBILIDADE-GERAL.txt"
 
           linhas = []
 
-          def titulo(texto):
-              linhas.append("")
-              linhas.append("=" * 45)
-              linhas.append(texto)
-              linhas.append("=" * 45)
+          def add(text=""):
+              linhas.append(str(text))
 
-          def contar(raiz, padrao):
+          def titulo(text):
+              add()
+              add("=" * 45)
+              add(text)
+              add("=" * 45)
+
+          def arquivos(raiz, padrao="*"):
               if not raiz.exists():
                   return []
               return list(raiz.rglob(padrao))
 
-          def adicionar(texto):
-              linhas.append(str(texto))
+          def procurar_nome(nome):
+              encontrados = []
+              for raiz in (SYSTEM, VENDOR):
+                  encontrados.extend(
+                      p for p in arquivos(raiz, nome)
+                      if p.is_file()
+                  )
+              return encontrados
 
-          adicionar("PAW OS - COMPATIBILIDADE GERAL")
-          adicionar("Dispositivo: Multilaser M7S Plus ML-JI08")
-          adicionar("Firmware original: V22_20220108")
-          adicionar("SoC esperado: Allwinner A50")
-          adicionar("Kernel esperado: Linux 4.9.56")
-          adicionar("Arquitetura esperada: ARMv7 32-bit")
+          add("PAW OS - COMPATIBILIDADE GERAL")
+          add("Dispositivo: Multilaser M7S Plus ML-JI08")
+          add("Firmware: V22_20220108")
+          add("SoC: Allwinner A50")
+          add("Kernel esperado: Linux 4.9.56")
+          add("Arquitetura esperada: ARMv7 32-bit")
 
           # SYSTEM
-          titulo("1. ANALISE DO SYSTEM")
+          titulo("1. SYSTEM")
 
-          adicionar("SYSTEM encontrado: " + str(SYSTEM.exists()))
+          system_files = arquivos(SYSTEM)
+          add(f"Entradas encontradas: {len(system_files)}")
+          add(f"Arquivos: {sum(p.is_file() for p in system_files)}")
 
-          arquivos_system = contar(SYSTEM, "*")
-          adicionar(f"Entradas encontradas: {len(arquivos_system)}")
-
-          props = contar(SYSTEM, "build.prop")
-          for prop in props:
+          for prop in arquivos(SYSTEM, "build.prop"):
               try:
-                  texto = prop.read_text(errors="ignore")
-                  for chave in (
-                      "ro.build.version.release",
-                      "ro.build.version.sdk",
-                      "ro.treble.enabled",
-                      "ro.build.fingerprint"
-                  ):
-                      for linha in texto.splitlines():
-                          if linha.startswith(chave + "="):
-                              adicionar(linha)
+                  for linha in prop.read_text(
+                      errors="ignore"
+                  ).splitlines():
+                      if linha.startswith((
+                          "ro.build.version.release=",
+                          "ro.build.version.sdk=",
+                          "ro.treble.enabled=",
+                          "ro.build.fingerprint="
+                      )):
+                          add(linha)
               except Exception:
                   pass
 
           link = SYSTEM / "vendor"
+
           if link.is_symlink():
-              adicionar("Link SYSTEM/vendor: " + os.readlink(link))
+              add("SYSTEM/vendor e link para: " + os.readlink(link))
           elif link.exists():
-              adicionar("SYSTEM/vendor: diretorio encontrado")
+              add("SYSTEM/vendor existe como diretorio.")
           else:
-              adicionar("SYSTEM/vendor: nao encontrado")
+              add("SYSTEM/vendor nao encontrado.")
 
           # VENDOR
-          titulo("2. ANALISE DO VENDOR")
+          titulo("2. VENDOR")
 
-          adicionar("VENDOR encontrado: " + str(VENDOR.exists()))
+          vendor_files = arquivos(VENDOR)
+          add(f"Entradas encontradas: {len(vendor_files)}")
 
-          modulos = contar(VENDOR, "*.ko")
-          adicionar(f"Total de modulos .ko: {len(modulos)}")
+          modulos = arquivos(VENDOR, "*.ko")
+          add(f"Modulos encontrados: {len(modulos)}")
 
           firmware = VENDOR / "etc/firmware"
-          adicionar("Pasta de firmware: " + str(firmware.exists()))
 
           if firmware.exists():
               for item in sorted(firmware.iterdir()):
-                  adicionar("Firmware: " + item.name)
+                  add("Firmware: " + item.name)
+          else:
+              add("Pasta de firmware nao encontrada.")
 
-          # Modulos e vermagic
-          titulo("3. MODULOS E DEPENDENCIAS")
+          # MODULOS
+          titulo("3. MODULOS E VERMAGIC")
 
-          vermagics = {}
+          validos = 0
+
           for modulo in modulos:
               resultado = subprocess.run(
                   ["modinfo", "-F", "vermagic", str(modulo)],
                   capture_output=True,
                   text=True
               )
+
               vermagic = resultado.stdout.strip()
-              vermagics[modulo.name] = vermagic
 
-              adicionar(
-                  f"{modulo.name}: {vermagic or 'vermagic nao identificado'}"
-              )
+              if "4.9.56" in vermagic and "ARMv7" in vermagic:
+                  validos += 1
 
-          validos = sum(
-              1 for v in vermagics.values()
-              if "4.9.56" in v and "ARMv7" in v
-          )
+              add(f"{modulo.name}: {vermagic or 'nao identificado'}")
 
-          adicionar(f"Modulos com vermagic esperado: {validos}/{len(modulos)}")
+              dependencias = subprocess.run(
+                  ["modinfo", "-F", "depends", str(modulo)],
+                  capture_output=True,
+                  text=True
+              ).stdout.strip()
 
-          # Inicializacao
-          titulo("4. INSmod E INICIALIZACAO")
+              if dependencias:
+                  add("  Dependencias: " + dependencias)
+
+          add(f"Modulos com vermagic esperado: {validos}/{len(modulos)}")
+
+          # INIT E INSMOD
+          titulo("4. INICIALIZACAO E INSMOD")
+
+          raizes = (SYSTEM, VENDOR, RAMDISK)
 
           scripts = []
-          for raiz in (VENDOR, SYSTEM, BOOT):
-              if raiz.exists():
-                  scripts.extend(contar(raiz, "*.rc"))
 
-          adicionar(f"Scripts RC encontrados: {len(scripts)}")
+          for raiz in raizes:
+              scripts.extend(arquivos(raiz, "*.rc"))
 
-          comandos = []
+          add(f"Scripts RC encontrados: {len(scripts)}")
+
+          total_insmod = 0
+
           for script in scripts:
               try:
                   texto = script.read_text(errors="ignore")
+
                   for numero, linha in enumerate(texto.splitlines(), 1):
                       if re.search(r"\binsmod\b", linha):
-                          comandos.append((script, numero, linha.strip()))
+                          total_insmod += 1
+                          add(f"{script}:{numero}: {linha.strip()}")
               except Exception:
                   pass
 
-          adicionar(f"Comandos insmod encontrados: {len(comandos)}")
+          add(f"Comandos insmod encontrados: {total_insmod}")
 
-          for script, numero, comando in comandos:
-              adicionar(f"{script}:{numero}: {comando}")
-
-          # Verificar caminhos de módulos
-          caminhos = [
-              "/vendor/modules/",
-              "/system/vendor/modules/"
-          ]
-
-          for caminho in caminhos:
-              adicionar(f"Caminho referenciado: {caminho}")
-
-          # VINTF
+          # HALS E VINTF
           titulo("5. VINTF E HALS")
 
           xmls = (
-              contar(VENDOR, "manifest.xml") +
-              contar(VENDOR, "compatibility_matrix.xml")
+              arquivos(VENDOR, "manifest.xml")
+              + arquivos(VENDOR, "compatibility_matrix.xml")
           )
 
-          adicionar(f"Arquivos VINTF encontrados: {len(xmls)}")
+          add(f"Arquivos VINTF encontrados: {len(xmls)}")
 
-          for arquivo in xmls:
-              adicionar("XML: " + str(arquivo))
+          for xml in xmls:
+              add("Arquivo: " + str(xml))
 
               try:
-                  raiz = ET.parse(arquivo).getroot()
+                  raiz = ET.parse(xml).getroot()
 
-                  adicionar("Versao XML: " + str(raiz.attrib))
+                  add("Atributos: " + str(raiz.attrib))
 
                   for hal in raiz.findall(".//hal"):
-                      nome = hal.findtext("name", default="?")
+                      nome = hal.findtext("name", "?")
                       versoes = [
-                          x.text for x in hal.findall("version")
-                          if x.text
+                          v.text for v in hal.findall("version")
+                          if v.text
                       ]
-                      adicionar(
-                          f"HAL: {nome} | versoes: {','.join(versoes)}"
+
+                      add(
+                          f"HAL: {nome} | "
+                          f"versoes: {','.join(versoes)}"
                       )
+
               except Exception as erro:
-                  adicionar("Erro lendo XML: " + str(erro))
+                  add("Erro XML: " + str(erro))
 
-          # Graficos
-          titulo("6. COMPATIBILIDADE GRAFICA")
+          # GRAFICOS
+          titulo("6. GRAFICOS E MALI")
 
-          nomes_graficos = [
+          graficos = [
               "libGLES_mali.so",
               "libEGL_mali.so",
               "gralloc.venus.so",
@@ -311,80 +474,112 @@ jobs:
               "mali.ko"
           ]
 
-          for nome in nomes_graficos:
-              encontrados = []
-              for raiz in (VENDOR, SYSTEM):
-                  encontrados.extend(
-                      p for p in contar(raiz, nome)
-                  )
-              adicionar(f"{nome}:")
+          for nome in graficos:
+              encontrados = procurar_nome(nome)
+
+              add(nome + ":")
+
               if encontrados:
                   for arquivo in encontrados:
-                      adicionar("  ENCONTRADO: " + str(arquivo))
+                      add("  ENCONTRADO: " + str(arquivo))
               else:
-                  adicionar("  NAO ENCONTRADO")
+                  add("  NAO ENCONTRADO")
 
-          # Android 10
-          titulo("7. ANALISE PRELIMINAR ANDROID 10")
+          # BIBLIOTECAS EGL E HW
+          titulo("7. BIBLIOTECAS GRAFICAS")
 
-          adicionar("Treble no SYSTEM: verificar propriedade ro.treble.enabled.")
-          adicionar("VINTF do VENDOR: arquivos e HALs listados acima.")
-          adicionar("Graficos: bibliotecas e driver Mali identificados acima.")
-          adicionar("Kernel: vermagic dos modulos comparado com 4.9.56.")
+          for raiz in (SYSTEM, VENDOR):
+              for pasta in ("lib", "lib64"):
+                  base = raiz / pasta
 
-          adicionar(
-              "IMPORTANTE: esta auditoria estatica nao confirma "
-              "compatibilidade completa com Android 10."
-          )
-          adicionar(
-              "A aprovacao definitiva exige comparar o manifest e a "
-              "compatibility matrix com o framework Android 10, "
-              "validar ABI/simbolos do kernel, SELinux e testar HALs "
-              "no dispositivo."
-          )
+                  if base.exists():
+                      for item in arquivos(base, "*.so"):
+                          nome = item.name.lower()
+
+                          if any(x in nome for x in (
+                              "mali", "egl", "gles",
+                              "gralloc", "composer"
+                          )):
+                              add(str(item))
 
           # BOOT
-          titulo("8. ANALISE DO BOOT E RAMDISK")
+          titulo("8. BOOT E RAMDISK")
 
-          boot_files = contar(BOOT, "*")
-          adicionar(f"Arquivos encontrados na pasta BOOT: {len(boot_files)}")
+          add("BOOT extraido: " + str(BOOT.exists()))
+          add("RAMDISK extraido: " + str(RAMDISK.exists()))
 
-          for arquivo in boot_files:
+          for arquivo in arquivos(BOOT):
               if arquivo.is_file():
-                  adicionar("BOOT: " + str(arquivo))
+                  add("BOOT: " + str(arquivo))
 
-          rc_boot = contar(BOOT, "*.rc")
-          adicionar(f"Scripts RC no BOOT: {len(rc_boot)}")
+          rc_boot = arquivos(RAMDISK, "*.rc")
+          add(f"Scripts RC no ramdisk: {len(rc_boot)}")
 
-          for arquivo in rc_boot:
-              adicionar("Script BOOT: " + str(arquivo))
+          for script in rc_boot:
+              add("Script: " + str(script))
 
-          # Resumo
-          titulo("9. RESULTADO")
+          # ANDROID 10
+          titulo("9. COMPATIBILIDADE ANDROID 10")
 
-          adicionar(f"Modulos encontrados: {len(modulos)}")
-          adicionar(f"Modulos com vermagic esperado: {validos}")
-          adicionar(f"Comandos insmod: {len(comandos)}")
-          adicionar(f"Arquivos VINTF: {len(xmls)}")
+          add("Treble: verificar propriedade do SYSTEM.")
+          add("VINTF: arquivos do VENDOR listados.")
+          add("HALs: interfaces e versoes listadas.")
+          add("Graficos: bibliotecas e driver Mali identificados.")
+          add("Kernel: vermagic dos modulos analisado.")
 
-          adicionar("")
-          adicionar("CONCLUSAO:")
-          adicionar(
-              "O relatorio identifica os componentes originais e "
-              "os pontos que precisam de validacao para o Paw OS."
-          )
-          adicionar(
-              "Nenhuma compatibilidade de inicializacao ou Android 10 "
-              "deve ser considerada aprovada apenas por esta analise."
+          add(
+              "A compatibilidade Android 10 ainda depende de "
+              "comparacao com a matriz do framework Android 10."
           )
 
-          OUT.write_text("\n".join(linhas) + "\n", encoding="utf-8")
+          add(
+              "Tambem e necessario validar ABI, simbolos do kernel, "
+              "SELinux, particionamento e funcionamento das HALs."
+          )
+
+          # RESUMO
+          titulo("10. RESUMO")
+
+          add(f"Arquivos SYSTEM: {len(system_files)}")
+          add(f"Arquivos VENDOR: {len(vendor_files)}")
+          add(f"Modulos: {len(modulos)}")
+          add(f"Modulos com vermagic esperado: {validos}")
+          add(f"Comandos insmod: {total_insmod}")
+          add(f"Arquivos VINTF: {len(xmls)}")
+
+          add()
+          add("RESULTADO:")
+          add(
+              "Analise estatica concluida. Este resultado nao "
+              "representa aprovacao definitiva de compatibilidade."
+          )
+
+          OUT.write_text(
+              "\n".join(linhas) + "\n",
+              encoding="utf-8"
+          )
+
           print(OUT.read_text(encoding="utf-8"))
           PY
 
           python3 trabalho/analisar.py
 
-      - name: Publicar relatorio
+      - name: Gerar diagnostico em caso de falha
+        if: failure()
+        run: |
+          mkdir -p trabalho/relatorio
+
+          {
+            echo "PAW OS - DIAGNOSTICO DE FALHA"
+            echo
+            echo "Arquivos baixados:"
+            find trabalho -maxdepth 3 -type f -printf '%p (%s bytes)\n'
+            echo
+            echo "Pastas:"
+            find trabalho -maxdepth 3 -type d
+          } > trabalho/relatorio/ERRO-DO-WORKFLOW.txt
+
+      - name: Publicar relatorios
         if: always()
         uses: actions/upload-artifact@v4
         with:
