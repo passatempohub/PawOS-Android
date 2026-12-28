@@ -1,0 +1,711 @@
+name: Paw OS - Auditoria Definitiva CAOS + V22
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  auditoria:
+    name: Auditoria completa da CAOS e do firmware
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Preparar ferramentas
+        shell: bash
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y \
+            brotli xz-utils e2fsprogs \
+            android-sdk-libsparse-utils \
+            file binutils kmod \
+            curl wget git unzip \
+            python3 python3-venv \
+            util-linux coreutils
+
+          mkdir -p work/caos work/stock work/logs
+          mkdir -p work/caos_root work/system_root work/vendor_root
+          mkdir -p audit
+
+      - name: Baixar firmware V22 do GitHub
+        shell: bash
+        run: |
+          set +e
+          mkdir -p work/firmware
+
+          if command -v gh >/dev/null 2>&1; then
+            gh release download firmware-v22 \
+              --repo passatempohub/PawOS-Android \
+              --dir work/firmware \
+              --clobber \
+              2>&1 | tee work/logs/download_firmware.log
+          else
+            echo "GH CLI não disponível." \
+              | tee work/logs/download_firmware.log
+          fi
+
+          echo "Arquivos encontrados:"
+          find work/firmware -type f -printf '%p (%s bytes)\n' \
+            | tee work/logs/firmware_files.txt
+
+      - name: Baixar SYSTEM original do Google Drive
+        shell: bash
+        run: |
+          set -e
+
+          python3 -m venv work/venv
+          work/venv/bin/pip install --upgrade pip
+          work/venv/bin/pip install gdown
+
+          work/venv/bin/gdown \
+            "https://drive.google.com/uc?id=1gdl72VvRJikwKyzJLN-w-c-LSJFEQHfh" \
+            -O work/stock/system.new.dat.br
+
+          test -s work/stock/system.new.dat.br
+
+          brotli -d -f \
+            work/stock/system.new.dat.br \
+            -o work/stock/system.new.dat
+
+          test -s work/stock/system.new.dat
+
+      - name: Baixar e verificar CAOS v224
+        shell: bash
+        run: |
+          set -e
+
+          URL="https://downloads.sourceforge.net/project/treblerom/CAOS/2020.10.29/caos-v224-201029-arm-avN.img.xz"
+
+          wget -O work/caos/caos.img.xz \
+            --tries=5 --timeout=60 "$URL"
+
+          echo "SHA-256 recebido:"
+          sha256sum work/caos/caos.img.xz \
+            | tee work/logs/caos_sha256.txt
+
+          EXPECTED="4fa9799ed4def1040e6f50d166e599a532e3945813f4efa62df550f13722372c"
+          ACTUAL="$(sha256sum work/caos/caos.img.xz | cut -d' ' -f1)"
+
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "ERRO: SHA-256 da CAOS não corresponde ao publicado."
+            exit 1
+          fi
+
+          xz -t work/caos/caos.img.xz
+          xz -dk -f work/caos/caos.img.xz
+
+          mv work/caos/caos.img work/caos/system.img
+
+          echo "Download e integridade da CAOS confirmados."
+
+      - name: Reconstruir imagens do firmware original
+        shell: bash
+        run: |
+          set +e
+
+          curl -L --fail \
+            https://raw.githubusercontent.com/xpirt/sdat2img/master/sdat2img.py \
+            -o work/sdat2img.py
+
+          if [ ! -s work/sdat2img.py ]; then
+            echo "Não foi possível obter sdat2img.py." \
+              | tee work/logs/reconstruction.log
+            exit 0
+          fi
+
+          find work/firmware -type f -name '*.br' | while read -r f; do
+            out="${f%.br}"
+            brotli -d -f "$f" -o "$out" \
+              >> work/logs/reconstruction.log 2>&1
+          done
+
+          build_image() {
+            NAME="$1"
+            DAT="$2"
+            TRANSFER="$3"
+            OUTPUT="$4"
+
+            if [ -s "$DAT" ] && [ -s "$TRANSFER" ]; then
+              echo "Reconstruindo $NAME..."
+              python3 work/sdat2img.py \
+                "$TRANSFER" "$DAT" "$OUTPUT" \
+                >> work/logs/reconstruction.log 2>&1
+
+              if [ -s "$OUTPUT" ]; then
+                echo "$NAME reconstruído."
+              else
+                echo "$NAME não foi reconstruído."
+              fi
+            else
+              echo "$NAME: arquivos necessários não encontrados."
+            fi
+          }
+
+          SYSTEM_TRANSFER="$(find work/firmware -type f \
+            -name 'system.transfer.list' -print -quit)"
+
+          VENDOR_TRANSFER="$(find work/firmware -type f \
+            -name 'vendor.transfer.list' -print -quit)"
+
+          VENDOR_DAT="$(find work/firmware -type f \
+            \( -name 'vendor.new.dat' -o -name 'vendor.dat' \) \
+            -print -quit)"
+
+          build_image \
+            "SYSTEM" \
+            "work/stock/system.new.dat" \
+            "$SYSTEM_TRANSFER" \
+            "work/stock/system.img"
+
+          build_image \
+            "VENDOR" \
+            "$VENDOR_DAT" \
+            "$VENDOR_TRANSFER" \
+            "work/stock/vendor.img"
+
+          find work/firmware -type f -name 'boot.img' \
+            -exec cp {} work/stock/boot.img \; \
+            2>/dev/null
+
+          find work/firmware -type f -name 'vendor.img' \
+            -exec cp {} work/stock/vendor.img \; \
+            2>/dev/null
+
+          echo "Reconstrução finalizada." \
+            | tee -a work/logs/reconstruction.log
+
+      - name: Identificar e montar imagens para leitura
+        shell: bash
+        run: |
+          set +e
+
+          prepare_image() {
+            NAME="$1"
+            IMAGE="$2"
+            MOUNT="$3"
+
+            if [ ! -s "$IMAGE" ]; then
+              echo "$NAME: imagem ausente."
+              return
+            fi
+
+            echo "===== $NAME =====" \
+              | tee -a work/logs/mount.log
+
+            file "$IMAGE" \
+              | tee -a work/logs/mount.log
+
+            SIZE="$(stat -c%s "$IMAGE")"
+            echo "Tamanho em bytes: $SIZE" \
+              | tee -a work/logs/mount.log
+
+            MAGIC="$(od -An -tx1 -N4 "$IMAGE" | tr -d ' \n')"
+
+            if [ "$MAGIC" = "3aff26ed" ]; then
+              echo "Formato sparse Android detectado."
+              simg2img "$IMAGE" "${IMAGE}.raw" \
+                >> work/logs/mount.log 2>&1
+
+              if [ -s "${IMAGE}.raw" ]; then
+                IMAGE="${IMAGE}.raw"
+              fi
+            else
+              echo "Imagem não identificada como sparse."
+            fi
+
+            blkid "$IMAGE" \
+              | tee -a work/logs/mount.log
+
+            dumpe2fs -h "$IMAGE" \
+              > "work/logs/${NAME}_filesystem.txt" 2>&1
+
+            e2fsck -fn "$IMAGE" \
+              > "work/logs/${NAME}_e2fsck.txt" 2>&1
+
+            mkdir -p "$MOUNT"
+
+            mount -o loop,ro,noload "$IMAGE" "$MOUNT" \
+              >> work/logs/mount.log 2>&1
+
+            if mountpoint -q "$MOUNT"; then
+              echo "$NAME montado somente para leitura."
+            else
+              echo "$NAME não pôde ser montado."
+            fi
+          }
+
+          prepare_image CAOS \
+            work/caos/system.img work/caos_root
+
+          prepare_image SYSTEM \
+            work/stock/system.img work/system_root
+
+          prepare_image VENDOR \
+            work/stock/vendor.img work/vendor_root
+
+          echo "Preparação das imagens concluída."
+
+      - name: Executar auditoria técnica completa
+        shell: bash
+        run: |
+          cat > work/audit.py <<'PY'
+          import os
+          import re
+          import json
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          OUT = Path("audit")
+          OUT.mkdir(exist_ok=True)
+
+          REPORT = []
+
+          def add(text=""):
+              REPORT.append(str(text))
+
+          def command(args):
+              try:
+                  p = subprocess.run(
+                      args, text=True, capture_output=True, timeout=30
+                  )
+                  return p.stdout + p.stderr
+              except Exception as e:
+                  return "Não foi possível executar: " + str(e)
+
+          def props(root):
+              result = {}
+              if not root.exists():
+                  return result
+              for p in root.rglob("build.prop"):
+                  try:
+                      for line in p.read_text(
+                          errors="ignore"
+                      ).splitlines():
+                          if "=" in line and not line.startswith("#"):
+                              k, v = line.split("=", 1)
+                              result[k.strip()] = v.strip()
+                  except Exception:
+                      pass
+              return result
+
+          def elf_info(path):
+              try:
+                  with open(path, "rb") as f:
+                      if f.read(4) != b"\x7fELF":
+                          return None
+              except Exception:
+                  return None
+
+              h = command(["readelf", "-h", str(path)])
+              machine = re.search(r"Machine:\s*(.+)", h)
+              cls = re.search(r"Class:\s*(.+)", h)
+              data = re.search(r"Data:\s*(.+)", h)
+
+              needed = command(["readelf", "-d", str(path)])
+              libs = re.findall(
+                  r"Shared library: \[(.*?)\]", needed
+              )
+
+              return {
+                  "path": str(path),
+                  "class": cls.group(1).strip() if cls else "?",
+                  "machine": machine.group(1).strip() if machine else "?",
+                  "data": data.group(1).strip() if data else "?",
+                  "needed": libs
+              }
+
+          def scan_elf(root, label):
+              files = []
+              if not root.exists():
+                  add(label + ": diretório não disponível.")
+                  return files
+
+              count = 0
+              for base, dirs, names in os.walk(root, followlinks=False):
+                  dirs[:] = [d for d in dirs if not os.path.islink(
+                      os.path.join(base, d)
+                  )]
+                  for name in names:
+                      path = Path(base) / name
+                      info = elf_info(path)
+                      if info:
+                          files.append(info)
+                          count += 1
+
+              add(f"{label}: {count} arquivos ELF identificados.")
+              arm = sum(
+                  "ARM" in x["machine"].upper()
+                  and "AArch64" not in x["machine"]
+                  for x in files
+              )
+              arm64 = sum("AArch64" in x["machine"] for x in files)
+              add(f"ELF ARM 32-bit: {arm}")
+              add(f"ELF ARM 64-bit: {arm64}")
+
+              other = [
+                  x for x in files
+                  if "ARM" not in x["machine"].upper()
+                  and "AArch64" not in x["machine"]
+              ]
+              if other:
+                  add("ELF de outras arquiteturas:")
+                  for x in other[:30]:
+                      add("  " + x["path"] + " -> " + x["machine"])
+
+              return files
+
+          def scan_modules(root, label):
+              if not root.exists():
+                  add(label + ": diretório não disponível.")
+                  return
+
+              modules = list(root.rglob("*.ko"))
+              add(f"{label}: {len(modules)} módulos .ko encontrados.")
+
+              for module in modules:
+                  result = command([
+                      "modinfo", "-F", "vermagic", str(module)
+                  ]).strip()
+                  if not result:
+                      result = "vermagic não identificado"
+                  add(f"{module.name}: {result}")
+
+          def scan_vintf(root, label):
+              if not root.exists():
+                  add(label + ": diretório não disponível.")
+                  return []
+
+              manifests = list(root.rglob("manifest.xml"))
+              matrices = list(root.rglob("compatibility_matrix.xml"))
+
+              add(f"{label}: manifests encontrados: {len(manifests)}")
+              add(f"{label}: compatibility matrices: {len(matrices)}")
+
+              hals = []
+
+              for path in manifests:
+                  add("Manifest: " + str(path))
+                  try:
+                      tree = ET.parse(path)
+                      for hal in tree.getroot().iter():
+                          if hal.tag.split("}")[-1] == "hal":
+                              name = ""
+                              versions = []
+                              for child in hal:
+                                  tag = child.tag.split("}")[-1]
+                                  if tag == "name":
+                                      name = (child.text or "").strip()
+                                  elif tag == "version":
+                                      versions.append(
+                                          (child.text or "").strip()
+                                      )
+                              if name:
+                                  entry = {
+                                      "name": name,
+                                      "versions": versions
+                                  }
+                                  hals.append(entry)
+                                  add(
+                                      "  HAL " + name
+                                      + " versões " + str(versions)
+                                  )
+                  except Exception as e:
+                      add("Erro lendo XML: " + str(e))
+
+              for path in matrices:
+                  add("Matrix: " + str(path))
+                  try:
+                      ET.parse(path)
+                      add("  XML válido.")
+                  except Exception as e:
+                      add("  XML inválido ou incompleto: " + str(e))
+
+              return hals
+
+          def inspect_filesystem(image_name, log_name):
+              path = Path("work/logs") / log_name
+              add(f"{image_name}: informações do filesystem")
+              if not path.exists():
+                  add("  Relatório dumpe2fs indisponível.")
+                  return
+              text = path.read_text(errors="ignore")
+              for key in (
+                  "Filesystem volume name",
+                  "Filesystem features",
+                  "Block count",
+                  "Free blocks",
+                  "Block size",
+                  "Inode count",
+                  "Free inodes"
+              ):
+                  for line in text.splitlines():
+                      if line.startswith(key + ":"):
+                          add("  " + line.strip())
+
+          def inspect_image(path, label):
+              path = Path(path)
+              add(f"===== IMAGEM {label} =====")
+              if not path.exists():
+                  add("Imagem não encontrada.")
+                  return
+              add("Tamanho: " + str(path.stat().st_size) + " bytes")
+              add(command(["file", str(path)]).strip())
+              add("SHA-256: " + command([
+                  "sha256sum", str(path)
+              ]).split()[0])
+
+          caos = Path("work/caos_root")
+          system = Path("work/system_root")
+          vendor = Path("work/vendor_root")
+
+          add("PAW OS - AUDITORIA DEFINITIVA CAOS + V22")
+          add("Dispositivo: Multilaser M7S Plus ML-JI08")
+          add("Hardware esperado: Allwinner A50 / ARMv7")
+          add("Kernel original esperado: Linux 4.9.56")
+          add("Firmware original: V22_20220108")
+          add("GSI analisada: CAOS v224 ARM avN")
+          add("Android esperado da GSI: 10")
+          add("Particionamento informado: A-only")
+          add("")
+
+          inspect_image("work/caos/system.img", "CAOS")
+          inspect_image("work/stock/system.img", "SYSTEM ORIGINAL")
+          inspect_image("work/stock/vendor.img", "VENDOR ORIGINAL")
+
+          add("")
+          add("===== PROPRIEDADES ANDROID =====")
+
+          for label, root in (
+              ("CAOS", caos),
+              ("SYSTEM ORIGINAL", system),
+              ("VENDOR ORIGINAL", vendor)
+          ):
+              p = props(root)
+              add(f"--- {label} ---")
+              if not p:
+                  add("Nenhum build.prop encontrado.")
+              for key in (
+                  "ro.build.version.release",
+                  "ro.build.version.sdk",
+                  "ro.build.version.codename",
+                  "ro.build.fingerprint",
+                  "ro.product.cpu.abi",
+                  "ro.product.cpu.abilist",
+                  "ro.treble.enabled",
+                  "ro.build.system_root_image",
+                  "ro.build.type",
+                  "ro.product.board",
+                  "ro.board.platform",
+                  "ro.hardware",
+                  "ro.sf.lcd_density"
+              ):
+                  if key in p:
+                      add(key + "=" + p[key])
+
+          add("")
+          add("===== ESTRUTURA SYSTEM-AS-ROOT =====")
+
+          for label, root in (("CAOS", caos), ("SYSTEM", system)):
+              add(label + ":")
+              if not root.exists():
+                  add("  Raiz não disponível.")
+                  continue
+              for name in (
+                  "init", "system", "vendor", "etc",
+                  "bin", "lib", "lib64", "apex"
+              ):
+                  item = root / name
+                  if item.exists() or item.is_symlink():
+                      add("  " + name + ": presente")
+              p = props(root)
+              add(
+                  "  ro.build.system_root_image="
+                  + p.get("ro.build.system_root_image", "não informado")
+              )
+
+          add("")
+          add("===== ARQUITETURA ELF =====")
+          caos_elf = scan_elf(caos, "CAOS")
+          stock_elf = scan_elf(system, "SYSTEM ORIGINAL")
+          vendor_elf = scan_elf(vendor, "VENDOR ORIGINAL")
+
+          add("")
+          add("===== DEPENDÊNCIAS ELF DA CAOS =====")
+          available = {
+              Path(x["path"]).name for x in caos_elf
+          }
+          missing = set()
+          for item in caos_elf:
+              for lib in item["needed"]:
+                  if lib not in available:
+                      missing.add(lib)
+          add("Bibliotecas DT_NEEDED sem correspondência pelo nome:")
+          if missing:
+              for lib in sorted(missing):
+                  add("  " + lib)
+          else:
+              add("Nenhuma dependência pendente pelo nome.")
+
+          add("")
+          add("===== MÓDULOS DO VENDOR =====")
+          scan_modules(vendor, "VENDOR")
+
+          add("")
+          add("===== VINTF / HAL =====")
+          vendor_hals = scan_vintf(vendor, "VENDOR")
+          caos_hals = scan_vintf(caos, "CAOS")
+
+          vendor_names = {h["name"] for h in vendor_hals}
+          caos_names = {h["name"] for h in caos_hals}
+
+          add("")
+          add("===== COMPARAÇÃO SIMPLES DE HAL =====")
+          add("HALs listadas no VENDOR: " + str(len(vendor_names)))
+          add("HALs encontradas na CAOS: " + str(len(caos_names)))
+          add("Essa comparação não substitui checkvintf.")
+
+          if vendor_names:
+              add("Nomes de HAL do vendor:")
+              for name in sorted(vendor_names):
+                  add("  " + name)
+
+          add("")
+          add("===== GRÁFICOS E HARDWARE =====")
+
+          for root_name, root in (
+              ("CAOS", caos), ("VENDOR", vendor)
+          ):
+              add(root_name + ":")
+              if root.exists():
+                  for pattern in (
+                      "*mali*.so", "*gralloc*.so",
+                      "*hwcomposer*.so", "*EGL*.so",
+                      "*GLES*.so", "*ion*.so",
+                      "mali.ko"
+                  ):
+                      found = list(root.rglob(pattern))
+                      for p in found[:30]:
+                          add("  " + str(p))
+
+          add("")
+          add("===== FSTAB E CONFIGURAÇÃO DE BOOT =====")
+
+          for label, root in (("CAOS", caos), ("VENDOR", vendor)):
+              add(label + ":")
+              if root.exists():
+                  files = list(root.rglob("fstab*"))
+                  add("  fstab encontrados: " + str(len(files)))
+                  for f in files[:15]:
+                      add("  " + str(f))
+                      try:
+                          for line in f.read_text(
+                              errors="ignore"
+                          ).splitlines():
+                              if line.strip() and not line.strip().startswith("#"):
+                                  add("    " + line[:250])
+                      except Exception:
+                          pass
+
+          add("")
+          add("===== SELINUX =====")
+
+          for label, root in (("CAOS", caos), ("VENDOR", vendor)):
+              if root.exists():
+                  policies = list(root.rglob("*.cil"))
+                  policies += list(root.rglob("sepolicy"))
+                  add(
+                      label + ": arquivos de policy encontrados: "
+                      + str(len(policies))
+                  )
+
+          add("")
+          add("===== VERIFICAÇÃO DE FERRAMENTAS =====")
+          for tool in ("checkvintf", "readelf", "modinfo",
+                       "simg2img", "dumpe2fs", "e2fsck"):
+              add(tool + ": " + (
+                  "disponível" if subprocess.call(
+                      ["bash", "-lc", "command -v " + tool],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL
+                  ) == 0 else "não disponível"
+              ))
+
+          add("")
+          add("===== LIMITES DA AUDITORIA =====")
+          add("- A presença de Treble não garante boot da GSI.")
+          add("- A comparação de nomes HAL não valida versões VINTF.")
+          add("- A arquitetura dos ELF não prova compatibilidade de ABI.")
+          add("- vermagic não comprova todos os símbolos dos módulos.")
+          add("- Bibliotecas gráficas presentes não provam aceleração funcional.")
+          add("- A-only informado não substitui a inspeção do layout físico.")
+          add("- O tamanho da imagem não é igual ao espaço usado.")
+          add("- Esta auditoria não executa a ROM em hardware.")
+          add("- Não foi realizado flash nem alteração no tablet.")
+          add("")
+          add("RESULTADO: análise estática. Compatibilidade final depende")
+          add("de validação VINTF completa e testes reais controlados.")
+
+          (OUT / "PAWOS-AUDITORIA-DEFINITIVA.txt").write_text(
+              "\n".join(REPORT) + "\n"
+          )
+
+          data = {
+              "caos_elf_count": len(caos_elf),
+              "system_elf_count": len(stock_elf),
+              "vendor_elf_count": len(vendor_elf),
+              "vendor_hal_count": len(vendor_names),
+              "caos_hal_count": len(caos_names),
+              "missing_caos_libraries_by_name": sorted(missing),
+              "vendor_hals": vendor_hals,
+              "caos_hals": caos_hals
+          }
+
+          (OUT / "PAWOS-AUDITORIA-DADOS.json").write_text(
+              json.dumps(data, indent=2)
+          )
+
+          print("\n".join(REPORT))
+          PY
+
+          python3 work/audit.py \
+            | tee audit/PAWOS-AUDITORIA-CONSOLE.txt
+
+      - name: Salvar logs e relatórios
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p audit/logs
+
+          cp -a work/logs/. audit/logs/ 2>/dev/null || true
+
+          find work -maxdepth 2 -type f \
+            \( -name '*.img' -o -name '*.xz' -o -name '*.br' \) \
+            -printf '%p - %s bytes\n' \
+            > audit/ARQUIVOS-BAIXADOS.txt 2>/dev/null || true
+
+          echo "Auditoria finalizada em $(date -u)" \
+            > audit/EXECUCAO.txt
+
+      - name: Publicar relatório
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PawOS-Auditoria-Definitiva-CAOS-V22
+          path: audit/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Desmontar imagens
+        if: always()
+        shell: bash
+        run: |
+          sudo umount work/caos_root 2>/dev/null || true
+          sudo umount work/system_root 2>/dev/null || true
+          sudo umount work/vendor_root 2>/dev/null || true
