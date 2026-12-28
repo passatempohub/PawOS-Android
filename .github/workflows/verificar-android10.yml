@@ -18,39 +18,53 @@ jobs:
 
       - name: Instalar ferramentas
         run: |
+          set -e
           sudo apt-get update
           sudo apt-get install -y \
             brotli e2fsprogs python3 python3-pip \
             git curl binutils kmod file unzip cpio \
             lz4 gzip xz-utils bzip2 lzop
 
-          pip install gdown
+          python3 -m pip install --break-system-packages gdown
 
       - name: Baixar arquivos da Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download firmware-v22 \
-            --repo passatempohub/PawOS-Android \
-            --pattern "vendor.new.dat.br"
+          set -e
 
           gh release download firmware-v22 \
             --repo passatempohub/PawOS-Android \
-            --pattern "vendor.transfer.list"
+            --pattern "vendor.new.dat.br" \
+            --clobber
 
           gh release download firmware-v22 \
             --repo passatempohub/PawOS-Android \
-            --pattern "system.transfer.list"
+            --pattern "vendor.transfer.list" \
+            --clobber
 
           gh release download firmware-v22 \
             --repo passatempohub/PawOS-Android \
-            --pattern "boot.img"
+            --pattern "system.transfer.list" \
+            --clobber
+
+          gh release download firmware-v22 \
+            --repo passatempohub/PawOS-Android \
+            --pattern "boot.img" \
+            --clobber
 
           gdown \
             "https://drive.google.com/uc?id=1gdl72VvRJikwKyzJLN-w-c-LSJFEQHfh" \
             -O system.new.dat.br
 
+          echo "Arquivos baixados:"
           ls -lh
+
+          test -s vendor.new.dat.br
+          test -s vendor.transfer.list
+          test -s system.transfer.list
+          test -s boot.img
+          test -s system.new.dat.br
 
       - name: Reconstruir SYSTEM e VENDOR
         run: |
@@ -58,6 +72,9 @@ jobs:
 
           brotli -d -f system.new.dat.br
           brotli -d -f vendor.new.dat.br
+
+          test -s system.new.dat
+          test -s vendor.new.dat
 
           git clone --depth 1 \
             https://github.com/xpirt/sdat2img.git
@@ -80,7 +97,17 @@ jobs:
           debugfs -R "rdump / $PWD/vendor_extraido" vendor.img \
             > vendor_extracao.log 2>&1 || true
 
-          test -f system_extraido/build.prop
+          echo "Verificando extração..."
+
+          find system_extraido -maxdepth 3 -type f | head -50
+          find vendor_extraido -maxdepth 3 -type f | head -50
+
+          if [ ! -f system_extraido/build.prop ] && \
+             [ ! -f system_extraido/system/build.prop ]; then
+            echo "ERRO: build.prop do SYSTEM não encontrado."
+            exit 1
+          fi
+
           test -d vendor_extraido
 
       - name: Baixar referências oficiais Android 10
@@ -92,16 +119,23 @@ jobs:
           for N in 1 2 3 4 5; do
             URL="$BASE/compatibility_matrix.$N.xml"
 
-            curl -L --fail "$URL" \
+            curl -L --fail --silent --show-error "$URL" \
               -o "referencias/compatibility_matrix.$N.xml" \
               || rm -f "referencias/compatibility_matrix.$N.xml"
           done
 
-          echo "Matrizes AOSP disponíveis:"
+          echo "Matrizes disponíveis:"
           ls -lh referencias/
+
+          if [ ! -s referencias/compatibility_matrix.5.xml ]; then
+            echo "AVISO: matriz FCM 5 não encontrada."
+            echo "A comparação Android 10 ficará inconclusiva."
+          fi
 
       - name: Extrair informações do BOOT
         run: |
+          set -e
+
           git clone --depth 1 \
             https://android.googlesource.com/platform/system/tools/mkbootimg \
             mkbootimg
@@ -143,6 +177,7 @@ jobs:
           SYSTEM = Path("system_extraido")
           VENDOR = Path("vendor_extraido")
           REF = Path("referencias")
+
           resultados = []
 
           def log(s=""):
@@ -151,7 +186,9 @@ jobs:
           def cmd(args):
               try:
                   return subprocess.check_output(
-                      args, stderr=subprocess.STDOUT, text=True
+                      args,
+                      stderr=subprocess.STDOUT,
+                      text=True
                   )
               except Exception:
                   return ""
@@ -167,6 +204,7 @@ jobs:
               for arquivo in arquivos:
                   if not arquivo.exists():
                       continue
+
                   try:
                       for linha in arquivo.read_text(
                           errors="ignore"
@@ -175,6 +213,7 @@ jobs:
                               return linha.split("=", 1)[1].strip()
                   except Exception:
                       pass
+
               return ""
 
           def xml(arquivo):
@@ -209,6 +248,7 @@ jobs:
                       continue
 
                   nome = valor(h, "name")
+
                   if not nome:
                       continue
 
@@ -250,10 +290,12 @@ jobs:
 
           log("PAW OS - AUDITORIA COMPLETA ANDROID 10")
           log("Dispositivo: Multilaser M7S Plus ML-JI08")
+          log("SoC esperado: Allwinner A50")
+          log("Plataforma: sun8iw15p1")
           log("Firmware: V22_20220108")
           log("=" * 65)
 
-          # 1 - IDENTIDADE E TREBLE
+          # 1 - SYSTEM E TREBLE
 
           log("\n1. SYSTEM E TREBLE")
 
@@ -269,22 +311,25 @@ jobs:
 
           registrar(
               "Project Treble",
-              "COMPATÍVEL" if treble == "true" else "INCONCLUSIVO",
-              "Propriedade declarada pelo SYSTEM"
+              "DECLARADO" if treble == "true" else "INCONCLUSIVO",
+              "Propriedade encontrada no SYSTEM"
           )
 
           log("Arquivos SYSTEM: " + str(len(list(SYSTEM.rglob("*")))))
           log("Arquivos VENDOR: " + str(len(list(VENDOR.rglob("*")))))
 
-          # 2 - MANIFESTOS E MATRIZES
+          # 2 - VINTF
 
-          log("\n2. VINTF E FRAMEWORK COMPATIBILITY MATRIX")
+          log("\n2. VINTF E MANIFESTOS")
 
           manifestos = []
           matrizes_vendor = []
+          manifestos_system = []
+          matrizes_system = []
 
           for f in arquivos(VENDOR, ".xml"):
               raiz = xml(f)
+
               if raiz is None:
                   continue
 
@@ -296,11 +341,9 @@ jobs:
               if tipo == "compatibility-matrix":
                   matrizes_vendor.append(f)
 
-          manifestos_system = []
-          matrizes_system = []
-
           for f in arquivos(SYSTEM, ".xml"):
               raiz = xml(f)
+
               if raiz is None:
                   continue
 
@@ -335,40 +378,38 @@ jobs:
           matrix_system = {}
 
           for f in manifestos:
-              dados = ler_hals(f)
-              for n, itens in dados.items():
+              for n, itens in ler_hals(f).items():
                   manifest_vendor.setdefault(n, []).extend(itens)
 
           for f in matrizes_vendor:
-              dados = ler_hals(f)
-              for n, itens in dados.items():
+              for n, itens in ler_hals(f).items():
                   matrix_vendor.setdefault(n, []).extend(itens)
 
           for f in manifestos_system:
-              dados = ler_hals(f)
-              for n, itens in dados.items():
+              for n, itens in ler_hals(f).items():
                   manifest_system.setdefault(n, []).extend(itens)
 
           for f in matrizes_system:
-              dados = ler_hals(f)
-              for n, itens in dados.items():
+              for n, itens in ler_hals(f).items():
                   matrix_system.setdefault(n, []).extend(itens)
 
           # 3 - MATRIZ ANDROID 10
 
-          log("\n3. MATRIZ OFICIAL ANDROID 10")
+          log("\n3. MATRIZ ANDROID 10")
 
           matriz_android10 = REF / "compatibility_matrix.5.xml"
 
           if matriz_android10.exists():
               matriz_aosp = ler_hals(matriz_android10)
+
               registrar(
                   "Matriz AOSP FCM 5",
-                  "ANALISADA",
-                  str(len(matriz_aosp)) + " HALs"
+                  "ARQUIVO ENCONTRADO",
+                  str(len(matriz_aosp)) + " HALs identificadas"
               )
           else:
               matriz_aosp = {}
+
               registrar(
                   "Matriz AOSP FCM 5",
                   "INCONCLUSIVO",
@@ -449,18 +490,27 @@ jobs:
               log("INSTÂNCIA AUSENTE: " + x)
 
           if total and not ausentes and not versoes_ruins and not instancias_ruins:
-              registrar("HALs FCM 5", "COMPATÍVEL",
-                        "Requisitos analisados atendidos")
+              registrar(
+                  "HALs FCM 5",
+                  "ANÁLISE SEM DIVERGÊNCIAS",
+                  "Comparação simplificada concluída"
+              )
           elif total:
-              registrar("HALs FCM 5", "INCOMPATÍVEL",
-                        "Existem divergências na comparação")
+              registrar(
+                  "HALs FCM 5",
+                  "DIVERGÊNCIAS ENCONTRADAS",
+                  "Comparação simplificada encontrou diferenças"
+              )
           else:
-              registrar("HALs FCM 5", "INCONCLUSIVO",
-                        "Nenhum requisito pôde ser comparado")
+              registrar(
+                  "HALs FCM 5",
+                  "INCONCLUSIVO",
+                  "Nenhum requisito pôde ser comparado"
+              )
 
           # 5 - MATRIZ DO VENDOR X FRAMEWORK
 
-          log("\n5. REQUISITOS DO VENDOR CONTRA FRAMEWORK")
+          log("\n5. MATRIZ VENDOR X FRAMEWORK")
 
           def comparar_matriz(matriz, manifesto, titulo):
               faltas = []
@@ -471,6 +521,7 @@ jobs:
                           continue
 
                       fornecidos = manifesto.get(nome, [])
+
                       if not fornecidos:
                           faltas.append(nome)
                           continue
@@ -495,14 +546,23 @@ jobs:
                           faltas.append(nome)
 
               if faltas:
-                  registrar(titulo, "INCOMPATÍVEL",
-                            ", ".join(sorted(set(faltas))))
+                  registrar(
+                      titulo,
+                      "DIVERGÊNCIAS",
+                      ", ".join(sorted(set(faltas)))
+                  )
               elif matriz:
-                  registrar(titulo, "COMPATÍVEL",
-                            "Requisitos analisados atendidos")
+                  registrar(
+                      titulo,
+                      "ANÁLISE SEM DIVERGÊNCIAS",
+                      "Comparação simplificada concluída"
+                  )
               else:
-                  registrar(titulo, "INCONCLUSIVO",
-                            "Matriz não encontrada")
+                  registrar(
+                      titulo,
+                      "INCONCLUSIVO",
+                      "Matriz não encontrada"
+                  )
 
           comparar_matriz(
               matrix_vendor,
@@ -518,7 +578,12 @@ jobs:
           vermagic_ok = 0
 
           for m in modulos:
-              vm = cmd(["modinfo", "-F", "vermagic", str(m)]).strip()
+              vm = cmd([
+                  "modinfo",
+                  "-F",
+                  "vermagic",
+                  str(m)
+              ]).strip()
 
               if vm.startswith("4.9.56") and "ARMv7" in vm:
                   vermagic_ok += 1
@@ -529,11 +594,17 @@ jobs:
           log("Vermagic esperado: " + str(vermagic_ok))
 
           if modulos and vermagic_ok == len(modulos):
-              registrar("Vermagic", "COMPATÍVEL",
-                        "Todos os módulos têm identificação esperada")
+              registrar(
+                  "Vermagic",
+                  "COMPATÍVEL EM IDENTIFICAÇÃO",
+                  "Todos os módulos apresentam a identificação esperada"
+              )
           else:
-              registrar("Vermagic", "INCONCLUSIVO",
-                        "Existem módulos divergentes ou ausentes")
+              registrar(
+                  "Vermagic",
+                  "INCONCLUSIVO",
+                  "Existem módulos divergentes ou ausentes"
+              )
 
           registrar(
               "Símbolos e CRC do kernel",
@@ -567,11 +638,17 @@ jobs:
                       if x.startswith(chave + "=") or
                       x.startswith("# " + chave + " is not set")
                   ]
-                  log(chave + ": " +
-                      (encontrados[0] if encontrados else "não encontrado"))
+
+                  log(
+                      chave + ": " +
+                      (encontrados[0] if encontrados else "não encontrado")
+                  )
           else:
-              registrar("Kernel config", "INCONCLUSIVO",
-                        "Configuração não extraída do BOOT")
+              registrar(
+                  "Kernel config",
+                  "INCONCLUSIVO",
+                  "Configuração não extraída do BOOT"
+              )
 
           # 8 - GRÁFICOS
 
@@ -593,9 +670,15 @@ jobs:
 
                   if caminho.suffix == ".so":
                       cab = cmd(["readelf", "-h", str(caminho)])
-                      log("Arquitetura: " +
-                          ("ARM32" if "ELF32" in cab and "ARM" in cab
-                           else "não confirmada"))
+
+                      arquitetura = (
+                          "ARM32"
+                          if "ELF32" in cab and "ARM" in cab
+                          else "não confirmada"
+                      )
+
+                      log("Arquitetura: " + arquitetura)
+
                       deps = cmd(["readelf", "-d", str(caminho)])
 
                       for dep in re.findall(
@@ -603,8 +686,11 @@ jobs:
                       ):
                           log("  Dependência: " + dep)
               else:
-                  registrar(item, "AUSENTE",
-                            "Arquivo não encontrado")
+                  registrar(
+                      item,
+                      "AUSENTE",
+                      "Arquivo não encontrado nesse caminho"
+                  )
 
           # 9 - SELINUX
 
@@ -618,13 +704,14 @@ jobs:
 
           log("Arquivos de política: " + str(len(politicas)))
 
-          for nome in [
-              "etc/selinux",
-              "etc/selinux/vendor_sepolicy.cil",
-              "etc/selinux/plat_sepolicy.cil"
-          ]:
-              if (VENDOR / nome).exists() or (SYSTEM / nome).exists():
-                  log("Encontrado: " + nome)
+          for base in [VENDOR, SYSTEM]:
+              for nome in [
+                  "etc/selinux",
+                  "etc/selinux/vendor_sepolicy.cil",
+                  "etc/selinux/plat_sepolicy.cil"
+              ]:
+                  if (base / nome).exists():
+                      log("Encontrado: " + str(base / nome))
 
           registrar(
               "Compatibilidade SELinux",
@@ -642,6 +729,7 @@ jobs:
 
           for f in fstats:
               log("FSTAB: " + str(f))
+
               try:
                   for l in f.read_text(errors="ignore").splitlines():
                       if l.strip() and not l.strip().startswith("#"):
@@ -652,7 +740,7 @@ jobs:
           registrar(
               "Layout de partições Android 10",
               "INCONCLUSIVO",
-              "Requer análise do mapa real de partições e requisitos da ROM"
+              "Requer análise do mapa real de partições"
           )
 
           # 11 - SERVIÇOS E INIT
@@ -670,8 +758,17 @@ jobs:
           for f in scripts:
               try:
                   conteudo = f.read_text(errors="ignore")
-                  servicos += len(re.findall(r"^\s*service\s+", conteudo, re.M))
-                  insmods += len(re.findall(r"\binsmod\b", conteudo))
+
+                  servicos += len(re.findall(
+                      r"^\s*service\s+",
+                      conteudo,
+                      re.M
+                  ))
+
+                  insmods += len(re.findall(
+                      r"\binsmod\b",
+                      conteudo
+                  ))
               except Exception:
                   pass
 
@@ -679,36 +776,39 @@ jobs:
           log("Declarações de serviços: " + str(servicos))
           log("Comandos insmod: " + str(insmods))
 
-          # 12 - RESUMO
+          # 12 - RESUMO FINAL
 
           log("\n" + "=" * 65)
           log("12. RESUMO FINAL")
 
           log("Android original: " + (android or "desconhecido"))
+          log("SDK original: " + (sdk or "desconhecido"))
           log("Treble: " + (treble or "desconhecido"))
           log("HALs analisadas: " + str(total))
           log("HALs atendidas: " + str(atendidos))
-          log("Módulos: " + str(len(modulos)))
-          log("Vermagic correto: " + str(vermagic_ok))
+          log("Módulos encontrados: " + str(len(modulos)))
+          log("Vermagic esperado: " + str(vermagic_ok))
 
           log("")
           log("LIMITAÇÕES IMPORTANTES:")
           log("- Comparação XML não substitui checkvintf oficial.")
-          log("- A matriz FCM 5 não cobre todos os requisitos possíveis")
-          log("  de atualização de dispositivos com FCM legado.")
-          log("- A compatibilidade completa exige avaliar também")
-          log("  manifests, matrizes, níveis FCM e interfaces AIDL/HIDL.")
-          log("- CRC, SELinux, gráficos e partições exigem validações")
-          log("  adicionais quando os arquivos necessários não existem.")
+          log("- FCM 5 isoladamente não comprova compatibilidade.")
+          log("- É necessário avaliar manifests, matrizes e interfaces.")
+          log("- CRC dos módulos não foi validado.")
+          log("- SELinux precisa de validação com políticas Android 10.")
+          log("- Presença de bibliotecas não comprova funcionamento gráfico.")
+          log("- O mapa real de partições precisa ser confirmado.")
           log("- A auditoria estática não comprova inicialização.")
 
           log("")
           log("RESULTADO:")
+          log("Este relatório é uma auditoria preliminar.")
           log("Não declarar compatibilidade definitiva sem validar")
-          log("todos os itens inconclusivos e testar o sistema.")
+          log("os itens inconclusivos e testar o sistema no dispositivo.")
 
           Path("RELATORIO_PAWOS_ANDROID10.txt").write_text(
-              "\n".join(resultados), encoding="utf-8"
+              "\n".join(resultados),
+              encoding="utf-8"
           )
 
           print("\n".join(resultados))
