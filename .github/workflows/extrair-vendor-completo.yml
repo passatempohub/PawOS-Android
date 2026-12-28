@@ -66,7 +66,14 @@ jobs:
 
           test -d PawOS-Vendor-Completo
 
-      - name: Gerar relatorio dos componentes
+      - name: Corrigir permissoes para compactacao
+        run: |
+          sudo chmod -R u+rwX PawOS-Vendor-Completo
+
+          find PawOS-Vendor-Completo \
+            -type d -exec chmod u+rwx {} +
+
+      - name: Gerar relatorio
         run: |
           REPORT="PawOS-Vendor-Completo/RELATORIO.txt"
 
@@ -74,18 +81,17 @@ jobs:
             echo "PAW OS - ANALISE COMPLETA DO VENDOR"
             echo "Dispositivo: Multilaser M7S Plus ML-JI08"
             echo "Firmware: V22_20220108"
-            echo "Kernel de referencia: Linux 4.9.56"
+            echo "Kernel: Linux 4.9.56"
             echo ""
 
-            echo "===== MODULOS DO KERNEL ====="
+            echo "===== MODULOS ====="
             find PawOS-Vendor-Completo \
               -type f -name "*.ko" -print | sort
 
             echo ""
             echo "===== FIRMWARE ====="
             find PawOS-Vendor-Completo \
-              -type f \( -path "*/firmware/*" -o -path "*/etc/firmware/*" \) \
-              -print | sort
+              -type f -path "*/firmware/*" -print | sort
 
             echo ""
             echo "===== BIBLIOTECAS ====="
@@ -93,26 +99,26 @@ jobs:
               -type f -name "*.so" -print | sort
 
             echo ""
-            echo "===== CONFIGURACOES DE INICIALIZACAO ====="
+            echo "===== CONFIGURACOES ====="
             find PawOS-Vendor-Completo \
-              -type f \( -name "*.rc" -o -name "fstab*" \) \
-              -print | sort
+              -type f \( -name "*.rc" -o -name "fstab*" \) -print | sort
 
             echo ""
-            echo "===== HASH SHA256 DOS MODULOS ====="
+            echo "===== HASH DOS MODULOS ====="
             find PawOS-Vendor-Completo \
               -type f -name "*.ko" -exec sha256sum {} \;
 
             echo ""
-            echo "===== ARQUIVOS TOTAIS ====="
+            echo "===== TOTAL DE ARQUIVOS ====="
             find PawOS-Vendor-Completo -type f | wc -l
 
           } > "$REPORT"
 
       - name: Criar pacote ZIP
         run: |
-          zip -qr -1 PawOS-Vendor-Completo.zip \
-            PawOS-Vendor-Completo
+          zip -qr -1 PawOS-Vendor-Completo.zip PawOS-Vendor-Completo
+
+          test -s PawOS-Vendor-Completo.zip
 
       - name: Publicar resultado
         uses: actions/upload-artifact@v4
