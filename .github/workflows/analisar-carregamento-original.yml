@@ -12,177 +12,118 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Preparar ambiente
+      - name: Preparar ferramentas
         run: |
           sudo apt-get update
-          sudo apt-get install -y brotli e2fsprogs python3 git unzip kmod
+          sudo apt-get install -y brotli e2fsprogs git python3 kmod
 
-      - name: Baixar arquivos do firmware V22
+      - name: Baixar firmware V22
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p downloads
+          mkdir -p entrada
           gh release download firmware-v22 \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "vendor.new.dat.br" \
             --pattern "vendor.transfer.list" \
-            --dir downloads
+            --dir entrada
 
-      - name: Reconstruir vendor.img
+      - name: Reconstruir vendor
         run: |
-          brotli -d -f downloads/vendor.new.dat.br \
-            -o downloads/vendor.new.dat
+          brotli -d entrada/vendor.new.dat.br \
+            -o entrada/vendor.new.dat
 
           git clone --depth 1 \
-            https://github.com/xpirt/sdat2img.git
+            https://github.com/xpirt/sdat2img.git ferramenta
 
-          python3 sdat2img/sdat2img.py \
-            downloads/vendor.transfer.list \
-            downloads/vendor.new.dat \
-            downloads/vendor.img
+          python3 ferramenta/sdat2img.py \
+            entrada/vendor.transfer.list \
+            entrada/vendor.new.dat \
+            vendor.img
 
-      - name: Extrair arquivos do Vendor
+      - name: Extrair vendor
         run: |
-          mkdir -p PawOS-Vendor-Completo
-          sudo debugfs -R \
-            "rdump / PawOS-Vendor-Completo" \
-            downloads/vendor.img
+          mkdir vendor_root
+          sudo debugfs -R "rdump / $PWD/vendor_root" vendor.img
+          sudo chown -R "$USER":"$USER" vendor_root
 
-          sudo chmod -R u+rwX PawOS-Vendor-Completo
-
-      - name: Analisar inicialização dos componentes
+      - name: Criar relatório resumido
         run: |
-          mkdir -p relatorio
-
-          REPORT="relatorio/ANALISE-CARREGAMENTO-ORIGINAL.txt"
+          ROOT="$PWD/vendor_root"
+          REPORT="PAWOS-ANALISE-CARREGAMENTO.txt"
 
           {
-            echo "=========================================="
             echo "PAW OS - ANALISE DO CARREGAMENTO ORIGINAL"
-            echo "Multilaser M7S Plus ML-JI08"
-            echo "Firmware V22_20220108"
-            echo "Kernel Linux 4.9.56"
-            echo "=========================================="
+            echo "Dispositivo: Multilaser M7S Plus ML-JI08"
+            echo "Firmware: V22_20220108"
+            echo "Kernel: Linux 4.9.56"
+            echo
+
+            echo "===== 1. INICIALIZACAO ====="
+
+            grep -RInE \
+              'insmod|modprobe|class_start|service |mount |firmware' \
+              "$ROOT/etc/init" 2>/dev/null |
+              head -n 60 || true
 
             echo
-            echo "1. SCRIPTS DE INICIALIZACAO ENCONTRADOS"
-            echo "------------------------------------------"
+            echo "===== 2. DRIVERS ====="
 
-            find PawOS-Vendor-Completo \
-              -type f -name "*.rc" | sort
-
-            echo
-            echo "2. COMANDOS DE CARREGAMENTO"
-            echo "------------------------------------------"
-
-            grep -RniE \
-              'insmod|modprobe|rmmod|load_modules|modules.load|service |class_start|class_start' \
-              PawOS-Vendor-Completo/etc \
-              PawOS-Vendor-Completo 2>/dev/null \
-              | head -n 1000 || true
+            find "$ROOT" -type f -name "*.ko" |
+              sed "s|$ROOT/||" |
+              sort
 
             echo
-            echo "3. INICIALIZACAO DA GPU MALI"
-            echo "------------------------------------------"
+            echo "===== 3. DEPENDENCIAS ====="
 
-            for f in \
-              PawOS-Vendor-Completo/etc/init/hw/init.sun8iw15p1.rc \
-              PawOS-Vendor-Completo/etc/init/hw/init.device.rc \
-              PawOS-Vendor-Completo/etc/init/hw/init.common.rc
-            do
-              if [ -f "$f" ]; then
-                echo
-                echo "ARQUIVO: $f"
-                grep -niE -C 5 \
-                  'mali|gpu|gralloc|hwcomposer|egl|graphics' "$f" || true
-              fi
+            find "$ROOT" -type f -name "*.ko" |
+              sort |
+              while read -r module; do
+                name="${module##*/}"
+                depends="$(modinfo -F depends "$module" 2>/dev/null || true)"
+
+                if [ -n "$depends" ]; then
+                  echo "$name -> $depends"
+                fi
+              done
+
+            echo
+            echo "===== 4. HARDWARE ====="
+
+            for item in mali gslX680 ft5x16 gt82x xradio gc2355; do
+              echo "-- $item --"
+              find "$ROOT" -iname "*$item*" |
+                sed "s|$ROOT/||" |
+                head -n 8
             done
 
             echo
-            echo "4. INICIALIZACAO DO WIFI XRADIO"
-            echo "------------------------------------------"
+            echo "===== 5. FIRMWARE ====="
 
-            for f in \
-              PawOS-Vendor-Completo/etc/init/init.wireless.xradio.rc \
-              PawOS-Vendor-Completo/etc/init/hw/init.device.rc \
-              PawOS-Vendor-Completo/etc/init/hw/init.common.rc
-            do
-              if [ -f "$f" ]; then
-                echo
-                echo "ARQUIVO: $f"
-                grep -niE -C 5 \
-                  'xradio|wlan|wifi|firmware|insmod|service' "$f" || true
-              fi
-            done
+            find "$ROOT/etc/firmware" -type f 2>/dev/null |
+              sed "s|$ROOT/||" |
+              sort
 
             echo
-            echo "5. INICIALIZACAO DO TOUCHSCREEN"
-            echo "------------------------------------------"
+            echo "===== 6. BIBLIOTECAS E HALS ====="
 
-            grep -RniE -C 4 \
-              'gslX680|ft5x16|gt82x|touchscreen|insmod' \
-              PawOS-Vendor-Completo/etc 2>/dev/null || true
-
-            echo
-            echo "6. CAMERA E AUDIO"
-            echo "------------------------------------------"
-
-            grep -RniE -C 3 \
-              'camera|vin_|gc030a|gc0310|gc2145|audio|sound|alsa' \
-              PawOS-Vendor-Completo/etc 2>/dev/null \
-              | head -n 500 || true
+            find "$ROOT" -type f |
+              grep -Ei 'mali|gralloc|hwcomposer|audio|camera|wifi|bluetooth' |
+              sed "s|$ROOT/||" |
+              head -n 30 || true
 
             echo
-            echo "7. METADADOS DOS MODULOS DO KERNEL"
-            echo "------------------------------------------"
-
-            find PawOS-Vendor-Completo/modules \
-              -type f -name "*.ko" | sort | while read module
-            do
-              echo
-              echo "MODULO: $module"
-              modinfo "$module" 2>/dev/null \
-                | grep -E '^(filename|description|author|license|depends|vermagic|alias):' \
-                || echo "Metadados modinfo indisponiveis"
-            done
-
-            echo
-            echo "8. FIRMWARES DISPONIVEIS"
-            echo "------------------------------------------"
-
-            find PawOS-Vendor-Completo/etc/firmware \
-              -maxdepth 2 -type f -printf '%f (%s bytes)\n' \
-              2>/dev/null | sort
-
-            echo
-            echo "9. CONFIGURACAO DE MONTAGEM"
-            echo "------------------------------------------"
-
-            if [ -f PawOS-Vendor-Completo/etc/fstab.sun8iw15p1 ]; then
-              cat PawOS-Vendor-Completo/etc/fstab.sun8iw15p1
-            fi
-
-            echo
-            echo "10. RESUMO DOS MODULOS"
-            echo "------------------------------------------"
-
-            find PawOS-Vendor-Completo/modules \
-              -type f -name "*.ko" | wc -l
-
-            echo "Quantidade de modulos .ko encontrados."
-
-            echo
-            echo "=========================================="
-            echo "FIM DA ANALISE"
-            echo "=========================================="
+            echo "===== FIM ====="
+            echo "Analise estatica dos arquivos do firmware."
+            echo "Compatibilidade com Android 10 ainda precisa ser testada."
 
           } > "$REPORT"
 
           cat "$REPORT"
 
-      - name: Gerar artefato do relatorio
+      - name: Publicar relatório
         uses: actions/upload-artifact@v4
         with:
-          name: PawOS-Carregamento-Original-V22
-          path: relatorio/
-          retention-days: 30
+          name: PawOS-Analise-Carregamento-Original
+          path: PAWOS-ANALISE-CARREGAMENTO.txt
+          if-no-files-found: error
