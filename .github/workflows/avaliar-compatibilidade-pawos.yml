@@ -1,0 +1,263 @@
+
+name: Paw OS - Avaliar compatibilidade
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analisar:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            brotli e2fsprogs git python3 kmod
+
+      - name: Baixar arquivos do firmware
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p entrada
+
+          gh release download firmware-v22 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "vendor.new.dat.br" \
+            --pattern "vendor.transfer.list" \
+            --dir entrada
+
+          # System é opcional nesta análise.
+          gh release download firmware-v22 \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "system.new.dat.br" \
+            --pattern "system.transfer.list" \
+            --dir entrada || true
+
+      - name: Reconstruir imagens
+        run: |
+          git clone --depth 1 \
+            https://github.com/xpirt/sdat2img.git ferramenta
+
+          brotli -d entrada/vendor.new.dat.br \
+            -o entrada/vendor.new.dat
+
+          python3 ferramenta/sdat2img.py \
+            entrada/vendor.transfer.list \
+            entrada/vendor.new.dat \
+            vendor.img
+
+          mkdir vendor_root
+
+          sudo debugfs -R \
+            "rdump / $PWD/vendor_root" vendor.img
+
+          sudo chown -R "$USER":"$USER" vendor_root
+
+          if [ -f entrada/system.new.dat.br ] && \
+             [ -f entrada/system.transfer.list ]; then
+
+            brotli -d entrada/system.new.dat.br \
+              -o entrada/system.new.dat
+
+            python3 ferramenta/sdat2img.py \
+              entrada/system.transfer.list \
+              entrada/system.new.dat \
+              system.img
+
+            mkdir system_root
+
+            sudo debugfs -R \
+              "rdump / $PWD/system_root" system.img
+
+            sudo chown -R "$USER":"$USER" system_root
+
+            echo "SYSTEM_DISPONIVEL=sim" >> "$GITHUB_ENV"
+          else
+            echo "SYSTEM_DISPONIVEL=nao" >> "$GITHUB_ENV"
+          fi
+
+      - name: Analisar compatibilidade
+        run: |
+          ROOT="$PWD/vendor_root"
+          SYSTEM="$PWD/system_root"
+          REPORT="PAWOS-RELATORIO-COMPATIBILIDADE.txt"
+
+          {
+            echo "PAW OS - RELATORIO DE COMPATIBILIDADE"
+            echo "Dispositivo: Multilaser M7S Plus ML-JI08"
+            echo "Kernel original esperado: 4.9.56"
+            echo "Arquitetura esperada: ARM 32-bit"
+            echo
+
+            echo "===== 1. COMPATIBILIDADE DOS MODULOS ====="
+
+            TOTAL=0
+            OK=0
+            FALHAS=0
+
+            while IFS= read -r module; do
+              TOTAL=$((TOTAL + 1))
+
+              NAME="${module##*/}"
+              VERSION="$(modinfo -F vermagic "$module" 2>/dev/null || true)"
+              DEPENDS="$(modinfo -F depends "$module" 2>/dev/null || true)"
+
+              if [[ "$VERSION" == 4.9.56* ]]; then
+                OK=$((OK + 1))
+              else
+                FALHAS=$((FALHAS + 1))
+                echo "VERIFICAR: $NAME"
+                echo "  vermagic: ${VERSION:-nao identificado}"
+              fi
+            done < <(find "$ROOT" -type f -name "*.ko")
+
+            echo "Total de módulos: $TOTAL"
+            echo "Com vermagic 4.9.56: $OK"
+            echo "Divergentes ou não identificados: $FALHAS"
+            echo
+            echo "Drivers principais:"
+
+            for NAME in mali gslX680new xradio_core xradio_mac \
+              xradio_wlan ft5x16_ts gt82x vin_io vin_v4l2; do
+
+              FILE="$(find "$ROOT" -type f \
+                -name "$NAME.ko" -print -quit)"
+
+              if [ -n "$FILE" ]; then
+                echo "$NAME: $(modinfo -F vermagic "$FILE" 2>/dev/null || echo desconhecido)"
+                echo "  Dependências: $(modinfo -F depends "$FILE" 2>/dev/null || echo nenhuma identificada)"
+              else
+                echo "$NAME: NÃO ENCONTRADO"
+              fi
+            done
+
+            echo
+            echo "AVALIACAO:"
+            echo "vermagic igual é um indício, não uma prova."
+            echo "Também é necessário verificar símbolos, CRCs e configuração do kernel."
+            echo
+
+            echo "===== 2. HALS E ANDROID 10 ====="
+
+            echo "Arquivos VINTF encontrados no vendor:"
+            find "$ROOT" -type f \
+              \( -iname "manifest*.xml" -o \
+                 -iname "compatibility_matrix*.xml" \) |
+              sed "s|$ROOT/||" | sort
+
+            echo
+            echo "Arquivos VINTF encontrados no system:"
+
+            if [ "$SYSTEM_DISPONIVEL" = "sim" ]; then
+              find "$SYSTEM" -type f \
+                \( -iname "manifest*.xml" -o \
+                   -iname "compatibility_matrix*.xml" \) |
+                sed "s|$SYSTEM/||" | sort
+            else
+              echo "Imagem system original não disponível."
+            fi
+
+            echo
+            echo "HALs declarados no vendor:"
+            grep -RhoE \
+              '<name>[^<]+</name>|<version>[^<]+</version>' \
+              "$ROOT/etc/vintf" "$ROOT"/*manifest*.xml \
+              2>/dev/null |
+              sort -u | head -n 35 || true
+
+            echo
+            echo "AVALIACAO:"
+            echo "O vendor original foi criado para Android 8.1."
+            echo "A compatibilidade com Android 10 exige comparar"
+            echo "os HALs com a matriz VINTF do Android 10."
+            echo "A presença de um HAL não comprova compatibilidade."
+            echo
+
+            echo "===== 3. SERVICOS DE HARDWARE ====="
+
+            grep -RhE \
+              '^[[:space:]]*service ' \
+              "$ROOT/etc/init" 2>/dev/null |
+              sort -u | head -n 35 || true
+
+            echo
+            echo "Serviços e inicialização relacionados ao hardware:"
+            grep -RInE \
+              'insmod|class_start|start |disabled|oneshot' \
+              "$ROOT/etc/init" 2>/dev/null |
+              head -n 35 || true
+
+            echo
+            echo "AVALIACAO:"
+            echo "Serviços declarados não são automaticamente obrigatórios."
+            echo "A lista identifica candidatos essenciais e serviços"
+            echo "associados a recursos específicos do tablet."
+            echo "A obrigatoriedade final depende das dependências do sistema."
+            echo
+
+            echo "===== 4. CAMINHOS DOS DRIVERS ====="
+
+            echo "Referências encontradas nos scripts:"
+            grep -RhoE \
+              '/(vendor|system/vendor)/modules/[^[:space:]]+\.ko' \
+              "$ROOT/etc/init" 2>/dev/null |
+              sort -u
+
+            echo
+            echo "Verificação dos módulos referenciados:"
+
+            grep -RhoE \
+              '/(vendor|system/vendor)/modules/[^[:space:]]+\.ko' \
+              "$ROOT/etc/init" 2>/dev/null |
+              sort -u |
+              while read -r PATH_REF; do
+
+                NAME="${PATH_REF##*/}"
+
+                if [ -f "$ROOT/modules/$NAME" ]; then
+                  echo "ENCONTRADO no vendor: $PATH_REF"
+                else
+                  echo "NÃO ENCONTRADO no vendor: $PATH_REF"
+                fi
+              done
+
+            echo
+            echo "Caminho system/vendor:"
+
+            if [ "$SYSTEM_DISPONIVEL" = "sim" ]; then
+              if [ -L "$SYSTEM/vendor" ]; then
+                echo "Link simbólico encontrado: $(readlink "$SYSTEM/vendor")"
+              elif [ -d "$SYSTEM/vendor" ]; then
+                echo "Diretório system/vendor encontrado."
+              else
+                echo "system/vendor não encontrado."
+              fi
+            else
+              echo "Não foi possível verificar: system indisponível."
+            fi
+
+            echo
+            echo "AVALIACAO:"
+            echo "Os caminhos devem corresponder à organização real"
+            echo "das partições e aos links simbólicos do dispositivo."
+            echo
+
+            echo "===== CONCLUSAO ====="
+            echo "Análise estática do firmware original."
+            echo "Nenhum módulo foi carregado ou testado no tablet."
+            echo "Compatibilidade definitiva exige testes reais."
+
+          } > "$REPORT"
+
+          cat "$REPORT"
+
+      - name: Publicar relatório
+        uses: actions/upload-artifact@v4
+        with:
+          name: PawOS-Relatorio-Compatibilidade
+          path: PAWOS-RELATORIO-COMPATIBILIDADE.txt
+          if-no-files-found: error
