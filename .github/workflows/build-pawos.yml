@@ -1,0 +1,510 @@
+# Paw OS 1.0 — build manual da imagem system.img
+# Destino no repositório: .github/workflows/build-pawos.yml
+# Repositório: passatempohub/PawOS-Android
+#
+# O que faz:
+#   1. Baixa a base CAOS (Android 10, ARM 32 bits, A-only).
+#   2. Baixa apps, Vendor.zip e firmware V22 original do Google Drive.
+#   3. Audita compatibilidade vendor x system (VINTF/HALs/build.prop).
+#      O vendor NÃO é apagado, NÃO é duplicado dentro do system e NÃO é
+#      modificado: os drivers (.ko/HALs) continuam na partição vendor
+#      original do tablet. Só geramos um system.img adaptado.
+#   4. Adapta o system: bootanimation + wallpapers (zip no repo, se
+#      existir), apps Paw (zip do Drive), toque padrão (mp3 no repo, se
+#      existir) e remove o Jelly (substituído pelo Paw Browser Lite).
+#   5. Confere o tamanho final (limite da partição system: 1,91 GiB) e
+#      publica system.img + relatório de auditoria como artifact.
+#
+# Instalação (depois, no TWRP): wipe Dalvik/Cache/Data/System,
+# NUNCA wipe Vendor; gravar system.img na partição System;
+# GApps core (Android 10, ARM) por fora, antes do primeiro boot.
+
+name: Build Paw OS
+
+on:
+  workflow_dispatch:
+    inputs:
+      pawos_version:
+        description: "Versão da Paw OS (ex.: 1.0)"
+        required: true
+        default: "1.0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-pawos
+  cancel-in-progress: false
+
+env:
+  # Base CAOS vanilla Android 10 ARM A-only (SourceForge / treblerom)
+  CAOS_URL: "https://sourceforge.net/projects/treblerom/files/CAOS/2020.10.29/caos-v224-201029-arm-avN.img.xz/download"
+  CAOS_FILE: "caos-v224-201029-arm-avN.img.xz"
+  # Arquivos do Vinicios no Google Drive (links públicos de visualização)
+  APPS_DRIVE_ID: "1cX1EiXowNQiT_10OHDUDRttaerCBUQsn"
+  VENDOR_DRIVE_ID: "1G9mBdUa42ASeCZZDhc21VvAnIehgFHsz"
+  FIRMWARE_DRIVE_ID: "1ZDITqJ81XGzzV7B0HGp0th3y3EpB8hVL"
+  # Partição system do M7S Plus ML-JI08: ~1,91 GiB (DiskInfo)
+  SYSTEM_PARTITION_LIMIT_BYTES: "2050846883"
+  # Tamanho de trabalho ao expandir a imagem p/ caber os apps (depois encolhe)
+  WORK_IMAGE_SIZE: "1800M"
+
+jobs:
+  build:
+    name: Gerar system.img da Paw OS
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Baixar o repositório (boot/wallpapers e toque, se existirem)
+        uses: actions/checkout@v4
+
+      - name: Instalar ferramentas
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq brotli attr e2fsprogs xz-utils android-sdk-libsparse-utils unzip zip file python3-pip
+          python3 -m pip install --quiet --upgrade gdown
+          mkdir -p work/downloads work/audit work/out
+          df -h .
+
+      - name: Baixar base CAOS (Android 10 ARM A-only)
+        working-directory: work/downloads
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 5 --retry-delay 10 \
+            -o "$CAOS_FILE" "$CAOS_URL"
+          ls -lh "$CAOS_FILE"
+          xz -t "$CAOS_FILE"
+          xz -dk "$CAOS_FILE"
+          mv "${CAOS_FILE%.xz}" ../caos-raw.img
+          if file ../caos-raw.img | grep -qi sparse; then simg2img ../caos-raw.img ../caos-system.img; else mv ../caos-raw.img ../caos-system.img; fi
+          ls -lh ../caos-system.img
+          file ../caos-system.img
+
+      - name: Baixar apps, Vendor.zip e firmware V22 do Drive
+        working-directory: work/downloads
+        run: |
+          set -euo pipefail
+          gdown "https://drive.google.com/file/d/${APPS_DRIVE_ID}/view" \
+            -O PawOS-apps-drive.zip
+          gdown "https://drive.google.com/file/d/${VENDOR_DRIVE_ID}/view" \
+            -O Vendor.zip
+          gdown "https://drive.google.com/file/d/${FIRMWARE_DRIVE_ID}/view" \
+            -O firmware-V22.zip
+          ls -lh
+          file PawOS-apps-drive.zip Vendor.zip firmware-V22.zip
+
+      - name: Auditar compatibilidade vendor x system (sem tocar no vendor)
+        run: |
+          set -uo pipefail
+          python3 - <<'PYEOF'
+          import os, re, subprocess, sys, zipfile
+          from pathlib import Path
+
+          WORK = Path("work")
+          DL = WORK / "downloads"
+          AUDIT = WORK / "audit"
+          AUDIT.mkdir(parents=True, exist_ok=True)
+          report = []
+          def log(s=""):
+              print(s); report.append(str(s))
+
+          def sh(cmd):
+              return subprocess.run(cmd, shell=True, capture_output=True, text=True)
+
+          def parse_props(text):
+              props = {}
+              for line in (text or "").splitlines():
+                  line = line.strip()
+                  if line and not line.startswith("#") and "=" in line:
+                      k, v = line.split("=", 1)
+                      props[k.strip()] = v.strip()
+              return props
+
+          def props_from_file(p):
+              try:
+                  return parse_props(Path(p).read_text(errors="ignore"))
+              except Exception:
+                  return {}
+
+          def debugfs_cat(img, path):
+              r = sh(f"debugfs -R 'cat {path}' {img} 2>/dev/null")
+              return r.stdout if r.returncode == 0 else ""
+
+          # ---------- system (CAOS) ----------
+          log("=" * 60)
+          log("AUDITORIA Paw OS — compatibilidade vendor x system")
+          log("Vendor: apenas lido. Nada e apagado, duplicado ou modificado.")
+          log("=" * 60)
+          sys_props = {}
+          for cand in ("/system/build.prop", "/build.prop"):
+              txt = debugfs_cat(WORK / "caos-system.img", cand)
+              if txt:
+                  sys_props = parse_props(txt)
+                  log(f"\n[system CAOS] build.prop em {cand}")
+                  break
+          if not sys_props:
+              log("\n[system CAOS] AVISO: build.prop nao lido via debugfs")
+          for k in ("ro.build.version.release", "ro.build.version.sdk",
+                    "ro.build.fingerprint", "ro.vndk.version",
+                    "ro.treble.enabled", "ro.product.cpu.abi",
+                    "ro.build.type"):
+              if k in sys_props:
+                  log(f"  {k}={sys_props[k]}")
+
+          # ---------- extrair vendor/firmware (somente leitura) ----------
+          def extract(zip_path, dest):
+              dest.mkdir(parents=True, exist_ok=True)
+              if not zipfile.is_zipfile(zip_path):
+                  log(f"  AVISO: {zip_path.name} nao e zip ({zip_path.stat().st_size} bytes)")
+                  return False
+              with zipfile.ZipFile(zip_path) as z:
+                  log(f"  {zip_path.name}: {len(z.namelist())} arquivos")
+                  for n in z.namelist()[:40]:
+                      log(f"    {n}")
+                  if len(z.namelist()) > 40:
+                      log(f"    ... (+{len(z.namelist())-40})")
+                  z.extractall(dest)
+              return True
+
+          def sdat2img(transfer_list, new_dat, out_img):
+              """Converte .new.dat (transfer list v1-v4, so comandos 'new')."""
+              lines = Path(transfer_list).read_text().splitlines()
+              version = int(lines[0]); total_blocks = int(lines[1])
+              idx = 2
+              if version >= 2:
+                  idx += 2  # stash entries / max stash blocks
+              BLOCK = 4096
+              with open(new_dat, "rb") as dat, open(out_img, "wb") as out:
+                  out.truncate(total_blocks * BLOCK)
+                  for line in lines[idx:]:
+                      parts = line.strip().split(" ")
+                      if not parts or parts[0] != "new" or len(parts) < 2:
+                          continue
+                      ranges = [int(x) for x in parts[1].split(",")]
+                      # ranges[0] = quantidade de numeros seguintes
+                      pairs = list(zip(ranges[1::2], ranges[2::2]))
+                      for start, end in pairs:
+                          for blk in range(start, end):
+                              data = dat.read(BLOCK)
+                              if not data:
+                                  return False
+                              out.seek(blk * BLOCK)
+                              out.write(data.ljust(BLOCK, b"\0"))
+              return True
+
+          def vendor_image_from_tree(tree):
+              """Se a arvore tem vendor.new.dat.br, gera vendor.img p/ leitura."""
+              for br in tree.rglob("vendor.new.dat.br"):
+                  tl = br.with_name("vendor.transfer.list")
+                  if not tl.exists():
+                      continue
+                  dat = br.with_suffix("")  # vendor.new.dat
+                  log(f"  Convertendo {br.name} -> vendor.img (auditoria)")
+                  if sh(f"brotli -d -f -o {dat} {br}").returncode != 0:
+                      log("  AVISO: falha ao descomprimir brotli"); return None
+                  img = AUDIT / "vendor-audit.img"
+                  if sdat2img(tl, dat, img):
+                      return img
+                  log("  AVISO: falha na conversao sdat2img")
+              for img in tree.rglob("vendor.img"):
+                  return img
+              return None
+
+          vendor_props, hal_names, ko_names = {}, set(), set()
+          for label, zname in (("Vendor.zip", "Vendor.zip"),
+                               ("firmware V22", "firmware-V22.zip")):
+              log(f"\n[{label}]")
+              tree = AUDIT / ("vendor-tree" if label == "Vendor.zip" else "firmware-tree")
+              if not extract(DL / zname, tree):
+                  continue
+              # build.prop solto na arvore extraida
+              for bp in tree.rglob("build.prop"):
+                  p = props_from_file(bp)
+                  if any(k.startswith("ro.vendor.") or k == "ro.board.platform" for k in p):
+                      vendor_props.update(p)
+                      log(f"  build.prop: {bp.relative_to(tree)}")
+              # modulos/drivers e HALs presentes (ficam no vendor do tablet)
+              for ko in tree.rglob("*.ko"):
+                  ko_names.add(ko.name)
+              for so in tree.rglob("*.so"):
+                  if "@" in so.name or "hal" in so.name.lower():
+                      hal_names.add(so.name)
+              # manifest VINTF solto
+              for man in list(tree.rglob("manifest.xml")) + list(tree.rglob("compatibility_matrix*.xml")):
+                  txt = man.read_text(errors="ignore")
+                  hals = sorted(set(re.findall(r"<name>([^<]+)</name>", txt)))
+                  log(f"  VINTF {man.relative_to(tree)}: {len(hals)} HALs")
+                  for h in hals[:30]:
+                      log(f"    {h}")
+              # vendor.new.dat.br -> imagem -> ler props/manifest via debugfs
+              img = vendor_image_from_tree(tree)
+              if img:
+                  for cand in ("/build.prop", "/vendor/build.prop"):
+                      txt = debugfs_cat(img, cand)
+                      if txt:
+                          vendor_props.update(parse_props(txt))
+                          log(f"  vendor build.prop lido de {cand} na imagem")
+                          break
+                  for cand in ("/etc/vintf/manifest.xml", "/vendor/etc/vintf/manifest.xml"):
+                      txt = debugfs_cat(img, cand)
+                      if txt:
+                          hals = sorted(set(re.findall(r"<name>([^<]+)</name>", txt)))
+                          log(f"  VINTF manifest ({cand}): {len(hals)} HALs")
+                          for h in hals[:40]:
+                              log(f"    {h}")
+                          break
+                  r = sh(f"debugfs -R 'ls -p /lib/modules' {img} 2>/dev/null")
+                  for tok in r.stdout.replace("/", " ").split():
+                      if tok.endswith(".ko"):
+                          ko_names.add(tok)
+
+          log("\n[vendor original]")
+          for k in ("ro.vendor.build.version.release", "ro.vendor.build.version.sdk",
+                    "ro.vendor.build.fingerprint", "ro.board.platform",
+                    "ro.vndk.version", "ro.product.board",
+                    "ro.hardware", "ro.vendor.product.cpu.abi"):
+              if k in vendor_props:
+                  log(f"  {k}={vendor_props[k]}")
+          if not vendor_props:
+              log("  AVISO: nenhum build.prop de vendor encontrado p/ conferir")
+          log(f"  Modulos .ko (drivers, ficam no vendor): {len(ko_names)}")
+          for ko in sorted(ko_names)[:40]:
+              log(f"    {ko}")
+          log(f"  Bibliotecas HAL .so vistas: {len(hal_names)}")
+          for so in sorted(hal_names)[:40]:
+              log(f"    {so}")
+
+          # ---------- comparacao ----------
+          log("\n[comparacao]")
+          sys_sdk = sys_props.get("ro.build.version.sdk", "?")
+          ven_sdk = vendor_props.get("ro.vendor.build.version.sdk", "?")
+          log(f"  SDK system (CAOS): {sys_sdk} | SDK vendor original: {ven_sdk}")
+          log("  GSI Android 10 sobre vendor Android 8.1 e o cenario esperado")
+          log("  (Treble): quem conversa com os drivers e a camada VNDK/HAL.")
+          sv, vv = sys_props.get("ro.vndk.version"), vendor_props.get("ro.vndk.version")
+          log(f"  VNDK system: {sv or 'nao declarado'} | VNDK vendor: {vv or 'nao declarado'}")
+          if sv and vv and sv != vv:
+              log("  AVISO: VNDK diferente — risco p/ Wi-Fi/camera/Bluetooth.")
+              log("  So o teste no tablet confirma o basico funcionando.")
+          abi = sys_props.get("ro.product.cpu.abi", "")
+          if abi and "arm64" in abi:
+              log(f"  ERRO: CAOS e arm64 ({abi}); tablet e ARM 32 bits!")
+              (AUDIT / "audit-report.txt").write_text("\n".join(report) + "\n")
+              sys.exit(1)
+          log(f"  ABI system: {abi or 'nao declarada (esperado armeabi-v7a)'}")
+          log("\nConclusao da auditoria: system adaptado, vendor original intacto.")
+          log("Nao apagar a particao Vendor no TWRP. Wi-Fi/camera/Bluetooth")
+          log("so o teste real no M7S Plus confirma.")
+
+          (AUDIT / "audit-report.txt").write_text("\n".join(report) + "\n")
+          PYEOF
+          echo "----- relatorio -----"
+          cat work/audit/audit-report.txt
+
+      - name: Adaptar o system (boot, wallpapers, apps, toque)
+        env:
+          PAWOS_VERSION: ${{ inputs.pawos_version }}
+        run: |
+          set -euo pipefail
+          cd work
+          cp caos-system.img system.img
+
+          # Expandir p/ caber apps/wallpapers (encolhe no final)
+          truncate -s "$WORK_IMAGE_SIZE" system.img
+          e2fsck -fy system.img || true
+          resize2fs system.img
+
+          mkdir -p mnt
+          sudo mount -o loop system.img mnt
+          trap 'sudo umount mnt 2>/dev/null || true' EXIT
+
+          # Layout: system-as-root (mnt/system) ou classico (mnt direto)
+          if [ -f mnt/system/build.prop ]; then
+            SYS=mnt/system
+          elif [ -f mnt/build.prop ]; then
+            SYS=mnt
+          else
+            echo "ERRO: build.prop nao encontrado na imagem CAOS"; exit 1
+          fi
+          echo "Raiz do system: $SYS"
+          grep -E 'ro.build.version.(release|sdk)|ro.product.cpu.abi' "$SYS/build.prop" || true
+
+          set_ctx() {  # contexto SELinux padrao de arquivo de sistema
+            sudo setfattr -n security.selinux \
+              -v 'u:object_r:system_file:s0' "$@" 2>/dev/null || true
+          }
+
+          # ---- bootanimation + wallpapers (zip na raiz do repo, se existir)
+          BOOTZIP="$(find "$GITHUB_WORKSPACE" -maxdepth 2 -iname 'PawOS-boot-wallpapers.zip' | head -n1 || true)"
+          if [ -n "$BOOTZIP" ]; then
+            echo "Boot/wallpapers: $BOOTZIP"
+            rm -rf boot-assets && mkdir boot-assets
+            unzip -o -q "$BOOTZIP" -d boot-assets
+            BOOTANIM="$(find boot-assets -iname 'bootanimation.zip' | head -n1 || true)"
+            if [ -n "$BOOTANIM" ]; then
+              # Substitui em todos os lugares onde a CAOS guarda a animacao
+              # (system/media e system/product/media, p/ nao sobrar a antiga)
+              sudo mkdir -p "$SYS/media"
+              sudo cp "$BOOTANIM" "$SYS/media/bootanimation.zip"
+              while IFS= read -r old; do
+                sudo cp "$BOOTANIM" "$old"
+              done < <(sudo find "$SYS" -iname 'bootanimation.zip' \
+                         ! -path "$SYS/media/bootanimation.zip" 2>/dev/null || true)
+              sudo chmod 0644 "$SYS/media/bootanimation.zip"
+              set_ctx "$SYS/media/bootanimation.zip"
+              echo "bootanimation.zip instalado"
+            fi
+            # Wallpapers: ficam disponiveis em media/wallpapers/pawos/
+            sudo mkdir -p "$SYS/media/wallpapers/pawos"
+            find boot-assets -type f \( -iname '*.jpg' -o -iname '*.jpeg' \
+              -o -iname '*.png' -o -iname '*.webp' \) \
+              ! -iname '*boot*' -print0 |
+            while IFS= read -r -d '' wp; do
+              sudo cp "$wp" "$SYS/media/wallpapers/pawos/"
+            done
+            sudo chmod -R a+rX "$SYS/media/wallpapers"
+            set_ctx "$SYS/media/wallpapers" "$SYS/media/wallpapers/pawos"
+            sudo find "$SYS/media/wallpapers" -type f \
+              -exec setfattr -n security.selinux \
+                -v 'u:object_r:system_file:s0' {} + 2>/dev/null || true
+            echo "Wallpapers instalados:"
+            sudo ls -lh "$SYS/media/wallpapers/pawos/" || true
+          else
+            echo "AVISO: PawOS-boot-wallpapers.zip nao esta no repo; pulando boot/wallpapers"
+          fi
+
+          # ---- apps Paw (zip do Drive): um APK por pasta em system/app
+          rm -rf apps-assets && mkdir apps-assets
+          if unzip -t -q downloads/PawOS-apps-drive.zip >/dev/null 2>&1; then
+            unzip -o -q downloads/PawOS-apps-drive.zip -d apps-assets
+          elif [ "$(head -c2 downloads/PawOS-apps-drive.zip)" = "PK" ]; then
+            cp downloads/PawOS-apps-drive.zip apps-assets/app.apk
+          else
+            echo "ERRO: arquivo de apps do Drive nao e zip/APK valido"; exit 1
+          fi
+          # Zips dentro do zip (parte1/parte2) tambem sao abertos
+          find apps-assets -iname '*.zip' -print0 |
+          while IFS= read -r -d '' inner; do
+            unzip -o -q "$inner" -d apps-assets/inner || true
+          done
+          APKS="$(find apps-assets -iname '*.apk' | sort)"
+          if [ -z "$APKS" ]; then
+            echo "ERRO: nenhum APK encontrado no zip de apps"; exit 1
+          fi
+          echo "APKs encontrados:"; echo "$APKS"
+          echo "$APKS" | while IFS= read -r apk; do
+            name="$(basename "$apk" .apk | tr -c 'A-Za-z0-9._-' '_' | sed 's/_\+$//')"
+            sudo mkdir -p "$SYS/app/$name"
+            sudo cp "$apk" "$SYS/app/$name/$name.apk"
+            sudo chmod 0755 "$SYS/app/$name"
+            sudo chmod 0644 "$SYS/app/$name/$name.apk"
+            set_ctx "$SYS/app/$name" "$SYS/app/$name/$name.apk"
+            echo "App instalado: $name"
+          done
+
+          # ---- Jelly sai (navegador e o Paw Browser Lite)
+          sudo find "$SYS/app" "$SYS/priv-app" "$SYS/product/app" \
+            "$SYS/product/priv-app" -maxdepth 1 -iname 'Jelly*' \
+            -exec rm -rf {} + 2>/dev/null || true
+          echo "Jelly removido (se existia)"
+
+          # ---- toque padrao (mp3 no repo, se existir)
+          RINGTONE="$(find "$GITHUB_WORKSPACE" -maxdepth 3 \
+            -iname 'paw_store_trilha_loop_3min.mp3' | head -n1 || true)"
+          if [ -n "$RINGTONE" ]; then
+            sudo mkdir -p "$SYS/media/audio/ringtones"
+            sudo cp "$RINGTONE" "$SYS/media/audio/ringtones/PawOS.mp3"
+            sudo chmod 0644 "$SYS/media/audio/ringtones/PawOS.mp3"
+            set_ctx "$SYS/media/audio/ringtones/PawOS.mp3"
+            echo "Toque padrao PawOS.mp3 instalado"
+          else
+            echo "AVISO: paw_store_trilha_loop_3min.mp3 nao esta no repo; toque fica o da CAOS"
+          fi
+
+          # ---- propriedades da Paw OS (sem mexer em fingerprint/VNDK)
+          {
+            echo ""
+            echo "# Paw OS"
+            echo "ro.pawos.version=$PAWOS_VERSION"
+            echo "ro.pawos.device=ML-JI08"
+            echo "ro.pawos.base=CAOS Android 10 ARM A-only"
+            if [ -n "$RINGTONE" ]; then
+              echo "ro.config.ringtone=PawOS.mp3"
+            fi
+          } | sudo tee -a "$SYS/build.prop" >/dev/null
+          sudo chmod 0644 "$SYS/build.prop"
+          set_ctx "$SYS/build.prop"
+
+          # Dono/permissoes gerais do que foi adicionado
+          sudo chown -R 0:0 "$SYS/app" "$SYS/media" 2>/dev/null || true
+          df -h mnt
+          sync
+          sudo umount mnt
+          trap - EXIT
+          echo "System adaptado e desmontado"
+
+      - name: Encolher, conferir tamanho (<= 1,91 GiB) e gerar checksum
+        run: |
+          set -euo pipefail
+          cd work
+          e2fsck -fy system.img || true
+          resize2fs -M system.img
+          # Margem pequena p/ primeiro boot nao nascer com system 100% cheio
+          CUR=$(stat -c%s system.img)
+          NEW=$((CUR + 32*1024*1024))
+          truncate -s "$NEW" system.img
+          e2fsck -fy system.img || true
+          resize2fs system.img
+          SIZE=$(stat -c%s system.img)
+          echo "system.img: $SIZE bytes (limite $SYSTEM_PARTITION_LIMIT_BYTES)"
+          if [ "$SIZE" -gt "$SYSTEM_PARTITION_LIMIT_BYTES" ]; then
+            echo "ERRO: system.img maior que a particao system (1,91 GiB)"
+            exit 1
+          fi
+          file system.img
+          sha256sum system.img | tee out/system.img.sha256
+          cp system.img out/system.img
+          cp audit/audit-report.txt out/audit-report.txt
+          cat > out/LEIA-ME.txt <<EOF
+          Paw OS ${{ inputs.pawos_version }} — M7S Plus ML-JI08
+          Base CAOS Android 10 ARM A-only, system adaptado.
+          Vendor original NAO vai dentro: drivers continuam no tablet.
+
+          No TWRP:
+          1. Backup antes (boot/system/vendor no cartao SD).
+          2. Wipe: Dalvik/Cache, Data e System. NUNCA Vendor.
+          3. Instalar > Instalar imagem > system.img > particao System.
+          4. GApps core Android 10 ARM por fora, antes do 1o boot.
+          5. Reiniciar. Wi-Fi/camera/Bluetooth so o teste confirma.
+          EOF
+          ls -lh out/
+
+      - name: Resumo da build
+        run: |
+          {
+            echo "## Paw OS ${{ inputs.pawos_version }} — system.img gerado"
+            echo ""
+            echo "- Base: CAOS Android 10 ARM A-only"
+            echo "- Vendor: original do tablet, intacto (nao duplicado)"
+            echo "- Tamanho: $(stat -c%s work/out/system.img) bytes (limite 1,91 GiB)"
+            echo "- SHA-256: \`$(cut -d' ' -f1 work/out/system.img.sha256)\`"
+            echo ""
+            echo "Baixe o artifact **PawOS-system-img** abaixo."
+            echo "Wi-Fi/camera/Bluetooth so o teste no tablet confirma."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar artifact (system.img + auditoria)
+        uses: actions/upload-artifact@v4
+        with:
+          name: PawOS-system-img
+          path: |
+            work/out/system.img
+            work/out/system.img.sha256
+            work/out/audit-report.txt
+            work/out/LEIA-ME.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 6
