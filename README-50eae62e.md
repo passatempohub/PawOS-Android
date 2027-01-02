@@ -21,13 +21,13 @@ Baixe o `PawOS-system-img.zip` na [página da versão 1.0](https://github.com/pa
 
 É preciso já ter o TWRP instalado no tablet.
 
-1. Extraia o zip para obter o arquivo `system.img`.
-2. Copie o `system.img` para um cartão SD.
-3. Reinicie o tablet no TWRP e faça o backup.
-4. Toque em **Install → Install Image** e escolha o `system.img`.
-5. Selecione **System Image** e deslize para confirmar.
-6. Volte, toque em **Wipe → Format Data** e digite `yes`. **Isso apaga seus arquivos internos.**
-7. Toque em **Reboot → System**. A primeira inicialização pode demorar.
+1. Extraia o zip para obter o arquivo `system.img` e copie-o para um cartão SD.
+2. Reinicie o tablet no TWRP e faça o backup (Boot, System, Vendor e Data), copiando-o para fora do tablet.
+3. Toque em **Wipe → Advanced Wipe** e marque **Dalvik/ART Cache**, **Cache**, **System** e **Data**. **Não marque Vendor — nunca apague a partição Vendor.** Deslize para confirmar. **Isso apaga seus dados.**
+4. Toque em **Install → Install Image**, escolha o `system.img`, selecione **System Image** e deslize para confirmar.
+5. Toque em **Reboot → System** e teste o PawOS **sem GApps** primeiro. A primeira inicialização pode demorar.
+6. Se funcionar, volte ao TWRP e instale o pacote **GApps core** (Install → escolha o zip dos GApps), **sem apagar a partição Data** desta vez.
+7. Toque em **Reboot → System**.
 
 ## 🛠️ Se algo der errado
 
