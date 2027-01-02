@@ -9,6 +9,7 @@ ROM personalizada com Android 10 para o tablet **M7S Plus (ML-JI08)**, criada us
 - Use **somente** no M7S Plus modelo **ML-JI08**. Confira o modelo na etiqueta ou na caixa. Em outro aparelho, o tablet pode parar de ligar.
 - Faça backup dos seus arquivos. A instalação apaga os dados do tablet.
 - No TWRP, faça um backup das partições Boot, System, Vendor e Data e copie para fora do tablet.
+- Você vai precisar de um **cartão SD** ou de um **pendrive com cabo OTG** para colocar o `system.img` e os GApps e para guardar o backup fora do tablet.
 - Deixe a bateria com pelo menos 60%.
 - **NUNCA apague a partição Vendor no TWRP.**
 - Instale por sua conta e risco.
